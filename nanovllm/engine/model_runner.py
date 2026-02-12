@@ -337,6 +337,13 @@ class ModelRunner:
         temperatures = []
         for seq in seqs:
             temperatures.append(seq.temperature)
+
+        if any(temp is None for temp in temperatures):
+            assert all(temp is None for temp in temperatures), (
+                "Either all sequences should have temperature set, or none of them should be set (for greedy sampling)"
+            )
+            return None
+
         temperatures = torch.tensor(
             temperatures, dtype=torch.float32, pin_memory=True
         ).cuda(non_blocking=True)

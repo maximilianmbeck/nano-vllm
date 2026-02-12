@@ -1,4 +1,3 @@
-import atexit
 from time import perf_counter
 from typing import Any
 from tqdm.auto import tqdm
@@ -38,7 +37,7 @@ class LLMEngine:
         self.scheduler = Scheduler(config)
 
         # Register the exit function to clean up the model runner processes when the program exits.
-        atexit.register(self.exit)
+        # atexit.register(self.exit)
 
     def exit(self):
         """Clean up the model runner processes."""

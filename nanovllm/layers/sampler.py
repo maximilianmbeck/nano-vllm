@@ -7,7 +7,14 @@ class Sampler(nn.Module):
         super().__init__()
 
     @torch.compile
-    def forward(self, logits: torch.Tensor, temperatures: torch.Tensor):
+    def forward(
+        self, logits: torch.Tensor, temperatures: torch.Tensor | None
+    ) -> torch.Tensor:
+        if temperatures is None:
+            # Greedy sampling
+            sample_tokens = logits.argmax(dim=-1)
+            return sample_tokens
+
         logits = logits.float().div_(temperatures.unsqueeze(dim=1))
         probs = torch.softmax(logits, dim=-1)
         sample_tokens = probs.div_(
