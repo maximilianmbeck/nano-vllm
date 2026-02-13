@@ -4,6 +4,7 @@ Contains metadata about the sequences in the current batch.
 """
 
 from dataclasses import dataclass
+
 import torch
 
 

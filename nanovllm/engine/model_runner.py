@@ -23,18 +23,22 @@ Only rank=0 returns the logits, other ranks return None.
 
 """
 
+import logging
 import pickle
+from multiprocessing.shared_memory import SharedMemory
+from multiprocessing.synchronize import Event
+
 import torch
 import torch.distributed as dist
-from multiprocessing.synchronize import Event
-from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
-from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
-from nanovllm.utils.context import set_context, get_context, reset_context
+from nanovllm.models.qwen3 import Qwen3ForCausalLM
+from nanovllm.utils.context import get_context, reset_context, set_context
 from nanovllm.utils.loader import load_model
+
+LOGGER = logging.getLogger(__name__)
 
 
 class ModelRunner:
@@ -50,6 +54,12 @@ class ModelRunner:
 
         dist.init_process_group(
             "nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank
+        )
+        logging.basicConfig(
+            level=logging.INFO,
+            format=f"[R{rank}] "
+            + "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+            force=True,
         )
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
@@ -67,6 +77,10 @@ class ModelRunner:
 
         # SharedMemory (CPU) setup for inter-process communication, e.g. for the sequences
         if self.world_size > 1:
+            dist.barrier()
+            LOGGER.info(
+                f"ModelRunner initialized for rank {rank} with world size {self.world_size}: Model:\n{self.model}\n"
+            )
             # The main process (rank=0) will create the shared memory and the other processes will connect to it.
             if rank == 0:
                 # Size of 2**20B ~ 1 MB should be sufficient for the method name and arguments.

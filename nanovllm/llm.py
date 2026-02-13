@@ -1,6 +1,7 @@
-from nanovllm.engine.llm_engine import LLMEngine
-from nanovllm.config import Config
 from dataclasses import fields
+
+from nanovllm.config import Config
+from nanovllm.engine.llm_engine import LLMEngine
 
 
 class LLM(LLMEngine):
