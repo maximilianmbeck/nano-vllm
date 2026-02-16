@@ -1,3 +1,6 @@
+# Own files
+outputs_tests
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

@@ -24,12 +24,16 @@ class Context:
     # Mapping between the actual cache slot indices in the allocated kv cache and the tokens in the input sequence.
     # Each element in the slot_mapping tensor corresponds to a token in the input sequence, and its value is the index of the cache slot in the kv cache where the key/value for that token is stored.
     slot_mapping: torch.Tensor | None = None  # (N_tokens,)
-    # The actual sequence lengths for each sequence in the batch. Used for decode without prefix cache.
+    # The actual sequence lengths for each sequence in the batch. Used for decode (with a single query) with prefix cache.
     context_lens: torch.Tensor | None = None  # (N_seqs,)
 
     # The block ids / idxes for per sequence. -1 is padding. Used for prefill and decode with prefix cache.
     # Assumes a kv_cache of shape (N_kv_cache_slots, block_size, num_kv_heads, head_dim), the block_ids index into the N_kv_cache_slots dimension of the kv cache.
     block_tables: torch.Tensor | None = None  # (N_seqs, max_num_blocks_per seq)
+
+    # Whether to return all logits for all tokens in the input sequence, or only the last token.
+    # Used for correctness testing.
+    return_all_logits: bool = False
 
 
 _CONTEXT = Context()
@@ -48,6 +52,7 @@ def set_context(
     slot_mapping=None,
     context_lens=None,
     block_tables=None,
+    return_all_logits=False,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -59,6 +64,7 @@ def set_context(
         slot_mapping,
         context_lens,
         block_tables,
+        return_all_logits,
     )
 
 

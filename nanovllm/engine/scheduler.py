@@ -44,14 +44,14 @@ class Scheduler:
         num_batched_tokens = 0
         while self.waiting and num_seqs < self.max_num_seqs:
             # Take a look at the first sequence in the waiting queue and check if we can schedule it for prefill.
+            # We can schedule this sequence for prefill, if
+            # 1) adding this sequence does not exceed the max number of batched tokens, and
+            # 2) we can allocate blocks for this sequence in the block manager.
             seq = self.waiting[0]
             if num_batched_tokens + len(
                 seq
             ) > self.max_num_batched_tokens or not self.block_manager.can_allocate(seq):
                 break
-            # We schedule this sequence for prefill, if
-            # 1) adding this sequence does not exceed the max number of batched tokens, and
-            # 2) we can allocate blocks for this sequence in the block manager.
 
             num_seqs += 1
             self.block_manager.allocate(seq)

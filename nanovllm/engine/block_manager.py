@@ -108,7 +108,8 @@ class BlockManager:
                     # TODO@max: when does this case happen?
                     block = self._allocate_block(block_id)
 
-            # Updated the block's hash and token ids if it is a cache miss, if it is a full block (i.e. len(token_ids) == block_size).
+            # If it is a full block (i.e. len(token_ids) == block_size),
+            # update the block's hash and token ids.
             if h != -1:
                 block.update(h, token_ids)
                 self.hash_to_block_id[h] = block_id

@@ -16,11 +16,13 @@ class LinearBase(nn.Module):
         output_size: int,
         bias: bool = False,
         tp_dim: int | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
         super().__init__()
         self.tp_dim = tp_dim
-        self.tp_rank = dist.get_rank()
-        self.tp_size = dist.get_world_size()
+        self.tp_rank = dist.get_rank() if tp_rank is None else tp_rank
+        self.tp_size = dist.get_world_size() if tp_size is None else tp_size
         self.weight = nn.Parameter(torch.empty(output_size, input_size))
         self.weight.weight_loader = self.weight_loader
         if bias:
@@ -55,9 +57,13 @@ class ColumnParallelLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
-        tp_size = dist.get_world_size()
-        super().__init__(input_size, divide(output_size, tp_size), bias, 0)
+        tp_size = dist.get_world_size() if tp_size is None else tp_size
+        super().__init__(
+            input_size, divide(output_size, tp_size), bias, 0, tp_rank, tp_size
+        )
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, *args):
         param_data = param.data
@@ -76,9 +82,11 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         input_size: int,
         output_sizes: list[int],
         bias: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
         self.output_sizes = output_sizes
-        super().__init__(input_size, sum(output_sizes), bias)
+        super().__init__(input_size, sum(output_sizes), bias, tp_rank, tp_size)
 
     def weight_loader(
         self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int
@@ -99,14 +107,16 @@ class QKVParallelLinear(ColumnParallelLinear):
         total_num_heads: int,
         total_num_kv_heads: int | None = None,
         bias: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
-        tp_size = dist.get_world_size()
+        tp_size = dist.get_world_size() if tp_size is None else tp_size
         total_num_kv_heads = total_num_kv_heads or total_num_heads
         self.head_size = head_size
         self.num_heads = divide(total_num_heads, tp_size)
         self.num_kv_heads = divide(total_num_kv_heads, tp_size)
         output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
-        super().__init__(hidden_size, output_size, bias)
+        super().__init__(hidden_size, output_size, bias, tp_rank, tp_size)
 
     def weight_loader(
         self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str
@@ -135,9 +145,13 @@ class RowParallelLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
-        tp_size = dist.get_world_size()
-        super().__init__(divide(input_size, tp_size), output_size, bias, 1)
+        tp_size = dist.get_world_size() if tp_size is None else tp_size
+        super().__init__(
+            divide(input_size, tp_size), output_size, bias, 1, tp_rank, tp_size
+        )
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
