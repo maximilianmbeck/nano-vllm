@@ -27,7 +27,7 @@ def test_session_folder() -> Path:
     file_handler = logging.FileHandler(filename=logfile)
     stdout_handler = logging.StreamHandler(sys.stdout)
     logging.basicConfig(
-        handlers=[file_handler],
+        handlers=[file_handler, stdout_handler],
         format="%(asctime)s %(levelname)s %(message)s",
         level=logging.INFO,
         force=True,

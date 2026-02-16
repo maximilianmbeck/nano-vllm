@@ -8,7 +8,7 @@ from transformers import AutoTokenizer
 
 from nanovllm import LLM, SamplingParams
 
-from .check_diffs import check_diffs_logits, logit_diff_log_str
+from .utils.check_diffs import check_diffs_logits, logit_diff_log_str
 
 LOGGER = logging.getLogger(__name__)
 
@@ -126,7 +126,7 @@ def test_qwen3_logits_tp(
 
     from nanovllm.config import Config
 
-    from .utils import compute_logits
+    from .utils.model_forward import compute_logits
 
     tokenizer = AutoTokenizer.from_pretrained(QWEN3_0_6B_CKPT_PATH, use_fast=True)
 
