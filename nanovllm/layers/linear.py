@@ -26,7 +26,9 @@ class LinearBase(nn.Module):
         self.weight = nn.Parameter(torch.empty(output_size, input_size))
         self.weight.weight_loader = self.weight_loader
         if bias:
-            self.bias = nn.Parameter(torch.empty(output_size))
+            # We initialize bias weights to zeros, to enable packing linear layers with bias and without bias together by filling the bias weights with zeros when bias is not used.
+            # The init overhead should be negligible since the bias weights are small compared to the weight matrix.
+            self.bias = nn.Parameter(torch.zeros(output_size))
             self.bias.weight_loader = self.weight_loader
         else:
             self.register_parameter("bias", None)
@@ -62,7 +64,12 @@ class ColumnParallelLinear(LinearBase):
     ):
         tp_size = dist.get_world_size() if tp_size is None else tp_size
         super().__init__(
-            input_size, divide(output_size, tp_size), bias, 0, tp_rank, tp_size
+            input_size,
+            divide(output_size, tp_size),
+            bias,
+            tp_dim=0,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, *args):
@@ -120,7 +127,16 @@ class QKVParallelLinear(ColumnParallelLinear):
 
     def weight_loader(
         self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str
-    ):
+    ) -> None:
+        """
+        Loads the shard of the weight corresponding to the local tp rank and the loaded_shard_id which indicates whether the shard is for q, k or v.
+
+        Args:
+            param: the parameter to load the weight shard into.
+            loaded_weight: the full weight tensor loaded from the checkpoint.
+            loaded_shard_id: a string in ["q", "k", "v"] indicating whether the shard is for q, k or v.
+        """
+        # Select the correct shard of the local tp rank parameter weight according to the loaded_shard_id
         param_data = param.data
         assert loaded_shard_id in ["q", "k", "v"]
         if loaded_shard_id == "q":
@@ -135,6 +151,84 @@ class QKVParallelLinear(ColumnParallelLinear):
                 self.num_heads * self.head_size + self.num_kv_heads * self.head_size
             )
         param_data = param_data.narrow(self.tp_dim, shard_offset, shard_size)
+        # Select the tp rank shard of the full loaded weight
+        loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
+        # Copy the loaded weight shard to the parameter data
+        param_data.copy_(loaded_weight)
+
+
+class QKVOIFParallelLinear(ColumnParallelLinear):
+    """
+    A TP linear layer that merge the projection of q, k, v, o-gate pre-activation, i-gate pre-activation and f-gate pre-activation in LSTM into one matrix for better efficiency.
+
+    Order of the merged output: [q_proj, k_proj, v_proj, ogate_preact_proj, igate_preact_proj, fgate_preact_proj]
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads_total: int,
+        head_size_v: int,
+        head_size_qk: int | None = None,
+        bias: bool = True,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+    ):
+        tp_size = dist.get_world_size() if tp_size is None else tp_size
+        # Number of local TP rank heads:
+        self.num_heads = divide(num_heads_total, tp_size)
+        self.head_size_v = head_size_v
+        self.head_size_qk = head_size_qk or head_size_v
+        output_size = self.num_heads * (
+            self.head_size_qk * 2  # q and k
+            + self.head_size_v * 2  # v and o gate
+            + 2  # i gate and f gate
+        )
+        super().__init__(
+            hidden_size, output_size, bias, tp_rank=tp_rank, tp_size=tp_size
+        )
+
+    def weight_loader(
+        self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str
+    ) -> None:
+        """
+        Select the tp the corresponding tp shard to the param data.
+        Args:
+            param: the parameter to load the weight shard into.
+            loaded_weight: the full weight tensor loaded from the checkpoint.
+            loaded_shard_id: a string in ["q", "k", "v", "o", "i", "f"] indicating whether the shard is for q, k, v, o-gate pre-activation, i-gate pre-activation or f-gate pre-activation.
+        """
+        param_data = param.data
+        assert loaded_shard_id in ["q", "k", "v", "o", "i", "f"]
+
+        # Weight shard is of shape [output_size, input_size] or [output_size] for bias
+        # This works for bias and for weight because the tp_dim is 0.
+
+        # Select the correct shard of the local tp rank parameter weight according to the loaded_shard_id
+        if loaded_shard_id == "q":
+            shard_size = self.num_heads * self.head_size_qk
+            shard_offset = 0
+        elif loaded_shard_id == "k":
+            shard_size = self.num_heads * self.head_size_qk
+            shard_offset = self.num_heads * self.head_size_qk
+        elif loaded_shard_id == "v":
+            shard_size = self.num_heads * self.head_size_v
+            shard_offset = self.num_heads * self.head_size_qk * 2
+        elif loaded_shard_id == "o":
+            shard_size = self.num_heads * self.head_size_v
+            shard_offset = self.num_heads * (self.head_size_qk * 2 + self.head_size_v)
+        elif loaded_shard_id == "i":
+            shard_size = self.num_heads * 1
+            shard_offset = self.num_heads * (
+                self.head_size_qk * 2 + self.head_size_v * 2
+            )
+        elif loaded_shard_id == "f":
+            shard_size = self.num_heads * 1
+            shard_offset = self.num_heads * (
+                self.head_size_qk * 2 + self.head_size_v * 2 + 1
+            )
+        param_data = param_data.narrow(self.tp_dim, shard_offset, shard_size)
+
         loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
         param_data.copy_(loaded_weight)
 
@@ -150,7 +244,12 @@ class RowParallelLinear(LinearBase):
     ):
         tp_size = dist.get_world_size() if tp_size is None else tp_size
         super().__init__(
-            divide(input_size, tp_size), output_size, bias, 1, tp_rank, tp_size
+            divide(input_size, tp_size),
+            output_size,
+            bias,
+            tp_dim=1,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):

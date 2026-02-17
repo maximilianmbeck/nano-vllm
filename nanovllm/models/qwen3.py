@@ -3,15 +3,14 @@ import torch.distributed as dist
 from torch import nn
 from transformers import Qwen3Config
 
-from nanovllm.layers.activation import SiluAndMul
 from nanovllm.layers.attention import Attention
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
-from nanovllm.layers.layernorm import RMSNorm
+from nanovllm.layers.feedforward import FeedForward
 from nanovllm.layers.linear import (
-    MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
+from nanovllm.layers.normalization import RMSNorm
 from nanovllm.layers.rotary_embedding import get_rope
 
 
@@ -97,40 +96,6 @@ class Qwen3Attention(nn.Module):
         return output
 
 
-class Qwen3MLP(nn.Module):
-    def __init__(
-        self,
-        hidden_size: int,
-        intermediate_size: int,
-        hidden_act: str,
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
-    ) -> None:
-        super().__init__()
-        self.gate_up_proj = MergedColumnParallelLinear(
-            hidden_size,
-            [intermediate_size] * 2,
-            bias=False,
-            tp_rank=tp_rank,
-            tp_size=tp_size,
-        )
-        self.down_proj = RowParallelLinear(
-            intermediate_size,
-            hidden_size,
-            bias=False,
-            tp_rank=tp_rank,
-            tp_size=tp_size,
-        )
-        assert hidden_act == "silu"
-        self.act_fn = SiluAndMul()
-
-    def forward(self, x):
-        gate_up = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x = self.down_proj(x)
-        return x
-
-
 class Qwen3DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -152,9 +117,9 @@ class Qwen3DecoderLayer(nn.Module):
             tp_rank=tp_rank,
             tp_size=tp_size,
         )
-        self.mlp = Qwen3MLP(
+        self.mlp = FeedForward(
             hidden_size=config.hidden_size,
-            intermediate_size=config.intermediate_size,
+            ffn_size=config.intermediate_size,
             hidden_act=config.hidden_act,
             tp_rank=tp_rank,
             tp_size=tp_size,
