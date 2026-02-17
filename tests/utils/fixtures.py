@@ -8,7 +8,7 @@ import pytest
 # We declare this here globally to enforca that there is only one timestamp per test session
 TIMESTAMP = None
 
-TEST_OUTPUT_FOLDER = Path(__file__).parents[1] / "outputs_tests"
+TEST_OUTPUT_FOLDER = Path(__file__).parents[2] / "outputs_tests"
 
 
 @pytest.fixture(scope="session")

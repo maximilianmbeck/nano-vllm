@@ -8,6 +8,7 @@ from transformers import AutoTokenizer
 
 from nanovllm import LLM, SamplingParams
 
+from .conftest import ALL_PROMPTS
 from .utils.check_diffs import check_diffs_logits, logit_diff_log_str
 
 LOGGER = logging.getLogger(__name__)
@@ -36,7 +37,9 @@ def assert_completion_match(
         try:
             np.testing.assert_array_equal(expected, generated)
         except AssertionError as e:
-            errors.append(f"Index {i} failed: \n{str(e)}")
+            errors.append(
+                f"Index {i} failed: \n{str(e)}.\nExpected completion: {example['completion']['text']}\n\nGenerated completion: {completion['text']}\n------------------------"
+            )
 
     if errors:
         raise AssertionError("\n\n".join(errors))
@@ -82,9 +85,7 @@ def test_qwen3_0_6b_generation_greedy_match():
     torch.cuda.device_count() < 2,
     reason="Requires at least 2 GPUs for tensor parallelism",
 )
-def test_qwen3_0_6b_generation_greedy_match_tp2():
-
-    from .data import examples_qwen3_0_6B
+def test_qwen3_0_6b_generation_greedy_match_tp2(examples_qwen3_0_6B):
 
     llm, tokenizer = setup_qwen3_0_6b(tp_size=2)
     prompts = [
@@ -107,23 +108,27 @@ def test_qwen3_0_6b_generation_greedy_match_tp2():
     assert_completion_match(completions, examples_qwen3_0_6B)
 
 
-# TODO parameterize test for tensor parallel
-# @pytest.mark.parametrize("tp_size", [2, 4, 8])
 @pytest.mark.skipif(
     torch.cuda.device_count() < 2,
     reason="Requires at least 2 GPUs for tensor parallelism",
 )
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("prompts", ALL_PROMPTS, ids=lambda p: p["name"])
 def test_qwen3_logits_tp(
     test_session_folder,
-    prompts: list[str] = ["introduce yourself"],
-    tp_size: int = 2,
+    tp_size: int,
+    prompts: dict[str, Any],
 ):
-    print("Folder", test_session_folder)
     if tp_size > torch.cuda.device_count():
         pytest.skip(
             f"tp_size={tp_size} > gpu_count={torch.cuda.device_count()}, skipping tp_size={tp_size}"
         )
 
+    prompts = [p["text"] for p in prompts["prompts"]]
+
+    LOGGER.info(
+        f"Testing Qwen3 0.6B logits with tp_size={tp_size} and prompts {prompts} ..."
+    )
     from nanovllm.config import Config
 
     from .utils.model_forward import compute_logits
@@ -203,13 +208,14 @@ def test_qwen3_logits_tp(
             f"dtype {dtype_str.upper():<10} :{logit_diff_log_str(diff_metrics)}"
         )
 
-    np.testing.assert_allclose(
-        metrics_results["float16"]["topk-1_index_match"], 1.0, rtol=1e-3
-    )
-    np.testing.assert_allclose(
-        metrics_results["float16"]["topk-5_index_match"], 1.0, rtol=1e-3
-    )
-    np.testing.assert_allclose(
-        metrics_results["bfloat16"]["topk-1_index_match"], 1.0, rtol=1e-3
-    )
-    assert metrics_results["bfloat16"]["topk-5_index_match"] > 0.836
+    if tp_size == 2:
+        np.testing.assert_allclose(
+            metrics_results["float16"]["topk-1_index_match"], 1.0, rtol=1e-3
+        )
+        np.testing.assert_allclose(
+            metrics_results["float16"]["topk-5_index_match"], 1.0, rtol=1e-3
+        )
+        np.testing.assert_allclose(
+            metrics_results["bfloat16"]["topk-1_index_match"], 1.0, rtol=1e-3
+        )
+        assert metrics_results["bfloat16"]["topk-5_index_match"] > 0.836

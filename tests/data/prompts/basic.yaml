@@ -1,0 +1,4 @@
+- name: introduce_yourself
+  description: Introduce yourself prompt
+  prompts:
+    - text: "introduce yourself"

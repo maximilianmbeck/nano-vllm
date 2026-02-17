@@ -1,7 +1,7 @@
 """Attention module for computing self-attention with flash attention and
 managing the KV cache for both prefill and decode steps.
 
-TODO@max: There seems to be no multi-turn conversation support in the current implementation.
+Multi-turn conversation is supported via prefix cache.
 
 """
 
