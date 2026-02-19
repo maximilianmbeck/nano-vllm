@@ -1,22 +1,22 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import nn
 
-from nanovllm.layers.activation import SoftCap
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
-from nanovllm.layers.linear import QKVOIFParallelLinear, RowParallelLinear, divide
-from nanovllm.layers.normalization import MultiHeadLayerNorm, RMSNorm
+from nanovllm.layers.linear import QKVOIFParallelLinear, RowParallelLinear
+from nanovllm.layers.mlstm_cell import mLSTMCell, mLSTMCellConfig
+from nanovllm.layers.normalization import RMSNorm
+from nanovllm.utils.context import get_context
 
 try:
     from mlstm_kernels.torch.backend_module import (
-        BackendModeType,
         ChunkwiseKernelType,
         DtypeType,
         SequenceKernelType,
         StepKernelType,
-        mLSTMBackend,
         mLSTMBackendConfig,
     )
 except ImportError:
@@ -85,41 +85,29 @@ class xLSTMLargeConfig:
     tie_word_embeddings: bool = False
     """Whether to tie the input and output word embedding weights."""
 
-
-@dataclass
-class mLSTMLayerConfig:
-    hidden_size: int
-    """Embedding dimension of the model."""
-    num_heads: int
-    """Number of heads."""
-    use_bias: bool = False
-    """Whether to use bias in linear layers."""
-    norm_eps: float = 1e-6
-    """Epsilon value for numerical stability in the normalization layers."""
-
-    head_size_v: int = 256
-    """Head dimension size of the value tensor."""
-    head_size_qk: int | None = None
-    """Head dimension size of the query and key tensors."""
-
-    gate_soft_cap: float = 15.0
-    """Soft cap value for the gates."""
-
-    mlstm_backend: mLSTMBackendConfig = field(default_factory=mLSTMBackendConfig)
-    """Configuration of the mLSTM backend."""
+    def __post_init__(self):
+        if self.head_size_qk is None:
+            self.head_size_qk = self.head_size_v
 
 
 class mLSTMLayer(nn.Module):
-    config_class = mLSTMLayerConfig
+    config_class = mLSTMCellConfig
 
     def __init__(
         self,
-        config: mLSTMLayerConfig,
+        config: mLSTMCellConfig,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ) -> None:
         super().__init__()
         self.config = config
+        assert config.head_size_qk is not None, (
+            "head_size_qk must be specified in the config."
+        )
+        self.head_size_qk: int = config.head_size_qk
+        self.head_size_v: int = config.head_size_v
+        self.num_heads: int = config.num_heads
+
         self.qkvoif_proj = QKVOIFParallelLinear(
             hidden_size=config.hidden_size,
             num_heads_total=config.num_heads,
@@ -129,14 +117,10 @@ class mLSTMLayer(nn.Module):
             tp_rank=tp_rank,
             tp_size=tp_size,
         )
+        # We prefer the act_fn as module, in order to show up in the model summary
+        # TODO: make sure this does not cause issues with torch.compile
         self.ogate_act_fn = nn.Sigmoid()
-        self.ifgate_soft_cap = SoftCap(config.gate_soft_cap)
-        self.mlstm_backend = mLSTMBackend(config.mlstm_backend)
-        self.norm_multihead = MultiHeadLayerNorm(
-            num_heads=divide(config.num_heads, tp_size),
-            head_size=config.head_size_v,
-            eps=config.norm_eps,
-        )
+        self.mlstm_cell = mLSTMCell(config, tp_rank=tp_rank, tp_size=tp_size)
         self.out_proj = RowParallelLinear(
             input_size=(config.head_size_v * config.num_heads),
             output_size=config.hidden_size,
@@ -145,11 +129,61 @@ class mLSTMLayer(nn.Module):
             tp_size=tp_size,
         )
 
+    @torch.compile
+    def _ogate_mul(self, h: torch.Tensor, ogate_preact: torch.Tensor) -> torch.Tensor:
+        ogate = self.ogate_act_fn(ogate_preact)
+        return h * ogate
+
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        # TODO from here
-        pass
+        N, D = hidden_states.shape  # (batch_size * seq_len, hidden_size)
+        assert D == self.config.hidden_size, (
+            f"Expected hidden size {self.config.hidden_size}, got {D}"
+        )
+        assert positions.shape == (N,), (
+            f"Expected positions shape {(N,)}, got {positions.shape}"
+        )
+
+        context = get_context()
+
+        # Merged projection for q, k, v, o, i, f:
+        qkvoif = self.qkvoif_proj(
+            hidden_states
+        )  # (N, num_heads * (head_size_qk * 2 + head_size_v * 2 + 2))
+
+        # Split the merged projection
+        q, k, v, ogate_preact, igate_preact, fgate_preact = torch.split(
+            qkvoif,
+            [
+                self.num_heads * self.head_size_qk,  # q
+                self.num_heads * self.head_size_qk,  # k
+                self.num_heads * self.head_size_v,  # v
+                self.num_heads * self.head_size_v,  # ogate pre-activation
+                self.num_heads * 1,  # igate pre-activation
+                self.num_heads * 1,  # fgate pre-activation
+            ],
+            dim=-1,
+        )
+        q = q.view(N, self.num_heads, self.head_size_qk)
+        k = k.view(N, self.num_heads, self.head_size_qk)
+        v = v.view(N, self.num_heads, self.head_size_v)
+        # i, f (N, num_heads)
+
+        h = self.mlstm_cell(
+            q,
+            k,
+            v,
+            igate_preact,
+            fgate_preact,
+            positions=positions,
+            cu_seqlens=context.cu_seqlens_q,
+            max_seqlen=context.max_seqlen_q,
+            memory_state_table=None,  # TODO: pass memory_state_table when implementing state caching
+        )  # (N, num_heads * head_size_v)
+        output = self._ogate_mul(h, ogate_preact)  # (N, num_heads * head_size_v)
+        output = self.out_proj(output)  # (N, hidden_size)
+        return output
 
 
 class xLSTMLargeBlock(nn.Module):
@@ -163,7 +197,7 @@ class xLSTMLargeBlock(nn.Module):
 
         self.norm_mlstm = RMSNorm(config.hidden_size, eps=config.norm_eps)
         self.mlstm_layer = mLSTMLayer(
-            config=mLSTMLayerConfig(
+            config=mLSTMCellConfig(
                 hidden_size=config.hidden_size,
                 num_heads=config.num_heads,
                 head_size_v=config.head_size_v,
@@ -226,7 +260,7 @@ class xLSTMLargeModel(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
         )
-        self.layers = nn.ModuleList(
+        self.blocks = nn.ModuleList(
             [
                 xLSTMLargeBlock(config, tp_rank=tp_rank, tp_size=tp_size)
                 for _ in range(config.num_blocks)
@@ -243,8 +277,8 @@ class xLSTMLargeModel(nn.Module):
         hidden_states = self.embed_tokens(input_ids)
 
         residual = None
-        for layer in self.layers:
-            hidden_states, residual = layer(positions, hidden_states, residual)
+        for block in self.blocks:
+            hidden_states, residual = block(positions, hidden_states, residual)
 
         hidden_states = self.norm_out(hidden_states)
 
@@ -255,14 +289,20 @@ class xLSTMLargeForCausalLM(nn.Module):
     config_class = xLSTMLargeConfig
 
     packed_modules_mapping = {
-        "q": ("qkvoif_proj", "q"),
-        "k": ("qkvoif_proj", "k"),
-        "v": ("qkvoif_proj", "v"),
-        "ogate_preact": ("qkvoif_proj", "o"),
-        "igate_preact": ("qkvoif_proj", "i"),
-        "fgate_preact": ("qkvoif_proj", "f"),
-        "proj_up_gate": ("gate_up_proj", "gate_preact"),
-        "proj_up": ("gate_up_proj", "up"),
+        ".q": (".qkvoif_proj", "q"),
+        ".k": (".qkvoif_proj", "k"),
+        ".v": (".qkvoif_proj", "v"),
+        ".ogate_preact": (".qkvoif_proj", "o"),
+        ".igate_preact": (".qkvoif_proj", "i"),
+        ".fgate_preact": (".qkvoif_proj", "f"),
+        "proj_up_gate.": ("gate_up_proj.", 0),
+        "proj_up.": ("gate_up_proj.", 1),
+    }
+    modules_mapping = {
+        "proj_down": "down_proj",
+        "multihead_norm": "mlstm_cell.norm_multihead",
+        "out_norm": "norm_out",
+        "embedding": "backbone.embed_tokens",
     }
 
     def __init__(
@@ -273,22 +313,76 @@ class xLSTMLargeForCausalLM(nn.Module):
     ):
         super().__init__()
         self.config = config
-        self.model = xLSTMLargeModel(config, tp_rank=tp_rank, tp_size=tp_size)
+        self.backbone = xLSTMLargeModel(config, tp_rank=tp_rank, tp_size=tp_size)
         self.lm_head = ParallelLMHead(
             config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
         )
         if config.tie_word_embeddings:
-            self.lm_head.weight.data = self.model.embed_tokens.weight.data
+            self.lm_head.weight.data = self.backbone.embed_tokens.weight.data
 
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        return self.model(input_ids, positions)
+        return self.backbone(input_ids, positions)
 
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         return self.lm_head(hidden_states)
+
+
+def create_xlstm_large_model_config(config_dict: dict[str, Any]) -> xLSTMLargeConfig:
+    def round_up_to_next_multiple_of(x: int, multiple_of: int) -> int:
+        """Rounds up x to the next multiple of multiple_of."""
+        return int(((x + multiple_of - 1) // multiple_of) * multiple_of)
+
+    if "head_size_v" in config_dict and "head_size_qk" in config_dict:
+        # This is an xLSTMLargeConfig dict from the nanovllm repo
+        return xLSTMLargeConfig(**config_dict)
+    else:
+        if "transformers_version" in config_dict:
+            # This is a transformers config dict, we need to convert it to xLSTMLargeConfig
+            hidden_size = config_dict["hidden_size"]
+
+        elif "qk_dim_factor" in config_dict and "v_dim_factor" in config_dict:
+            hidden_size = config_dict["embedding_dim"]
+        else:
+            raise ValueError(
+                f"Unknown config dict format. Given keys: {config_dict.keys()}"
+            )
+
+        num_heads = config_dict["num_heads"]
+        head_size_v = int(hidden_size * config_dict["v_dim_factor"]) // num_heads
+        head_size_qk = int(hidden_size * config_dict["qk_dim_factor"]) // num_heads
+        ffn_size = round_up_to_next_multiple_of(
+            hidden_size * config_dict["ffn_proj_factor"],
+            config_dict["ffn_round_up_to_multiple_of"],
+        )
+        return xLSTMLargeConfig(
+            hidden_size=hidden_size,
+            num_heads=num_heads,
+            num_blocks=config_dict["num_blocks"],
+            vocab_size=config_dict["vocab_size"],
+            ffn_size=ffn_size,
+            head_size_v=head_size_v,
+            head_size_qk=head_size_qk,
+            use_bias=config_dict.get("use_bias", False),
+            norm_eps=config_dict.get("norm_eps", 1e-6),
+            chunkwise_kernel=config_dict.get(
+                "chunkwise_kernel", "chunkwise--triton_limit_chunk"
+            ),
+            sequence_kernel=config_dict.get(
+                "sequence_kernel", "native_sequence__triton"
+            ),
+            step_kernel=config_dict.get("step_kernel", "triton"),
+            chunk_size=config_dict.get("chunk_size", 64),
+            autocast_kernel_dtype=config_dict.get("autocast_kernel_dtype", "bfloat16"),
+            eps=config_dict.get("eps", 1e-6),
+            inference_state_dtype=config_dict.get("inference_state_dtype", "float32"),
+            gate_soft_cap=config_dict.get("gate_soft_cap", 15.0),
+            output_logit_soft_cap=config_dict.get("output_logit_soft_cap", 30.0),
+            tie_word_embeddings=config_dict.get("tie_word_embeddings", False),
+        )

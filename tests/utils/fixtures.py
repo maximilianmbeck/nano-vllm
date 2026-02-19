@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +30,7 @@ def test_session_folder() -> Path:
     logging.basicConfig(
         handlers=[file_handler, stdout_handler],
         format="%(asctime)s %(levelname)s %(message)s",
-        level=logging.INFO,
+        level=os.environ.get("LOG_LEVEL", logging.INFO),
         force=True,
     )
     LOGGER = logging.getLogger(__name__)

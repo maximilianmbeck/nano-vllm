@@ -1,6 +1,9 @@
+import json
 import logging
 import os
+import re
 from collections import OrderedDict
+from dataclasses import asdict, is_dataclass
 from glob import glob
 from pathlib import Path
 
@@ -17,28 +20,45 @@ def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
 
 
 def load_model(model: nn.Module, path: str):
-    LOGGER.debug(f"Loading model \n {model}\n\n from [{path}]...")
+    # LOGGER.debug(f"Loading model \n {model}\n\n from [{path}]...")
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
+    modules_mapping = getattr(model, "modules_mapping", {})
     for file in glob(os.path.join(path, "*.safetensors")):
         with safe_open(file, "pt", "cpu") as f:
             for weight_name in f.keys():
+                LOGGER.debug(f"Processing weight {weight_name} from file {file}...")
                 for k in packed_modules_mapping:
                     if k in weight_name:
                         v, shard_id = packed_modules_mapping[k]
                         param_name = weight_name.replace(k, v)
+                        LOGGER.debug(
+                            f"Loading packed weight [{weight_name}] into module [{param_name}] with mapping {packed_modules_mapping[k]}."
+                        )
                         param = model.get_parameter(param_name)
                         weight_loader = getattr(param, "weight_loader")
                         weight_loader(param, f.get_tensor(weight_name), shard_id)
                         break
                 else:
-                    param = model.get_parameter(weight_name)
+                    for k in modules_mapping:
+                        if k in weight_name:
+                            param_name = weight_name.replace(k, modules_mapping[k])
+                            LOGGER.debug(
+                                f"Loading weight [{weight_name}] into module [{param_name}] with mapping ({k},{modules_mapping[k]})."
+                            )
+                            break
+                    else:
+                        param_name = weight_name
+                        LOGGER.debug(
+                            f"Loading weight [{weight_name}] into module [{param_name}] without mapping."
+                        )
+                    param = model.get_parameter(param_name)
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, f.get_tensor(weight_name))
 
 
-def params_to_safetensors(
+def state_dict_to_safetensors(
     state_dict: OrderedDict[str, torch.Tensor],
     output_path: Path | str,
     max_shard_size_bytes: int = 1 << 30,  # 1GB
@@ -83,10 +103,79 @@ def params_to_safetensors(
     LOGGER.info(f"Checkpoint saved as {output_path}")
 
 
+def safetensors_to_state_dict(
+    input_path: Path | str,
+    device: str | torch.device = "cpu",
+) -> OrderedDict[str, torch.Tensor]:
+    """
+    Loads a state dict from a safetensors checkpoint written by `state_dict_to_safetensors`.
+
+    Supports both:
+    - single file checkpoints: `model.safetensors`
+    - sharded checkpoints: `model_0.safetensors`, `model_1.safetensors`, ...
+    """
+
+    assert str(input_path).endswith(".safetensors"), (
+        "Input path must end with .safetensors"
+    )
+    input_path = Path(input_path)
+
+    files_to_load: list[Path]
+    if input_path.exists():
+        files_to_load = [input_path]
+    else:
+        shard_pattern = f"{input_path.stem}_*.safetensors"
+        shard_files = list(input_path.parent.glob(shard_pattern))
+        if not shard_files:
+            raise FileNotFoundError(
+                f"No safetensors file found at {input_path} and no shards matching {shard_pattern}."
+            )
+
+        def _shard_index(path: Path) -> int:
+            match = re.search(r"_(\d+)\.safetensors$", path.name)
+            return int(match.group(1)) if match else -1
+
+        files_to_load = sorted(shard_files, key=_shard_index)
+
+    state_dict: OrderedDict[str, torch.Tensor] = OrderedDict()
+    for file in files_to_load:
+        with safe_open(str(file), "pt", str(device)) as f:
+            for key in f.keys():
+                if key in state_dict:
+                    raise ValueError(f"Duplicate tensor key found while loading: {key}")
+                state_dict[key] = f.get_tensor(key)
+
+    LOGGER.info(f"Checkpoint loaded from {len(files_to_load)} file(s): {input_path}")
+    return state_dict
+
+
 def save_model(save_dir: str | Path, model: nn.Module, exist_ok: bool = False) -> None:
+    """
+    Saves the model checkpoint to the specified directory in safetensors format.
+
+    The directory will have the following structure:
+
+    save_dir/
+      model.safetensors (or model_0.safetensors, model_1.safetensors, ... if sharding is needed)
+      config.json
+    """
 
     save_dir = Path(save_dir)
-    assert save_dir.is_dir(), f"{save_dir} is not a valid directory."
+
     save_dir.mkdir(parents=True, exist_ok=exist_ok)
 
-    #
+    # Save the config
+    assert hasattr(model, "config"), "Model must have a config attribute to be saved."
+    config = model.config
+    if is_dataclass(config) and not isinstance(config, type):
+        config_dict = asdict(config)
+    elif hasattr(config, "to_dict"):
+        config_dict = config.to_dict()
+    else:
+        raise ValueError("Model config must be a dataclass or have a to_dict method.")
+    with open(save_dir / "config.json", "w") as f:
+        json.dump(config_dict, f)
+
+    # Save the model weights
+    state_dict = model.state_dict()
+    state_dict_to_safetensors(state_dict, save_dir / "model.safetensors")
