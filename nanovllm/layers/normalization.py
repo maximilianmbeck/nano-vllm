@@ -1,5 +1,11 @@
+import logging
+
 import torch
 from torch import nn
+
+from nanovllm.layers.linear import divide
+
+LOGGER = logging.getLogger(__name__)
 
 
 class RMSNorm(nn.Module):
@@ -57,23 +63,40 @@ class MultiHeadLayerNorm(nn.Module):
         eps: float = 1e-6,
         use_weight: bool = True,
         use_bias: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
         super().__init__()
-        hidden_size = num_heads * head_size
-        self.hidden_size = hidden_size
-        self.num_heads = num_heads
+        self.tp_rank = tp_rank if tp_rank is not None else 0
+        self.tp_size = tp_size if tp_size is not None else 1
+        self.num_heads_total = num_heads
+        self.num_heads = divide(num_heads, tp_size)
         self.head_size = head_size
+        hidden_size = self.num_heads * head_size
+        self.hidden_size = hidden_size
         self.eps = eps
 
         if use_weight:
             self.weight = nn.Parameter(torch.ones(hidden_size))
+            self.weight.weight_loader = self.weight_loader
         else:
             self.weight = None
 
         if use_bias:
             self.bias = nn.Parameter(torch.zeros(hidden_size))
+            self.bias.weight_loader = self.weight_loader
         else:
             self.bias = None
+
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        param_data = param.data
+        shard_size = param_data.shape[0]
+        start_idx = self.tp_rank * shard_size
+        end_idx = start_idx + shard_size
+        LOGGER.debug(
+            f"loading mhnorm {param.shape} from {loaded_weight.shape} for rank {self.tp_rank}"
+        )
+        param_data.copy_(loaded_weight[start_idx:end_idx])
 
     @torch.compile
     def _apply_weight_bias(self, x: torch.Tensor) -> torch.Tensor:
@@ -108,3 +131,10 @@ class MultiHeadLayerNorm(nn.Module):
         x = x.reshape(B, S, self.hidden_size)  # (B, S, NH * DH)
         x = self._apply_weight_bias(x)
         return x
+
+    def extra_repr(self) -> str:
+        return (
+            f"num_heads_total={self.num_heads_total}, num_heads={self.num_heads}, head_size={self.head_size}, eps={self.eps}, "
+            f"use_weight={self.weight is not None}, use_bias={self.bias is not None}, "
+            f"tp_rank={self.tp_rank}, tp_size={self.tp_size}"
+        )

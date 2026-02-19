@@ -35,12 +35,21 @@ def soft_cap(values: torch.Tensor, cap_value: float | torch.Tensor) -> torch.Ten
 class SoftCap(nn.Module):
     def __init__(self, cap_value: float | None):
         super().__init__()
-        self.cap_value = cap_value
+        self.enabled = cap_value is not None
+        if self.enabled:
+            self.register_buffer("cap_value", torch.tensor(cap_value))
+
+    @torch.compile
+    def _soft_cap(self, x: torch.Tensor, cap_value: torch.Tensor) -> torch.Tensor:
+        assert cap_value is not None, (
+            "cap_value must be provided when soft cap is enabled"
+        )
+        return cap_value * torch.tanh(x / cap_value)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.cap_value is None:
+        if not self.enabled:
             return x
-        return soft_cap(x, self.cap_value)
+        return self._soft_cap(x, self.cap_value)
 
     def extra_repr(self) -> str:
-        return f"cap_value={self.cap_value}"
+        return f"cap_value={self.cap_value.item() if self.enabled else None}"

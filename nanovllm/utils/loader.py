@@ -20,7 +20,7 @@ def default_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
 
 
 def load_model(model: nn.Module, path: str):
-    # LOGGER.debug(f"Loading model \n {model}\n\n from [{path}]...")
+    LOGGER.debug(f"Loading model \n {model}\n\n from [{path}]...")
     packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
     modules_mapping = getattr(model, "modules_mapping", {})
     for file in glob(os.path.join(path, "*.safetensors")):
@@ -31,10 +31,10 @@ def load_model(model: nn.Module, path: str):
                     if k in weight_name:
                         v, shard_id = packed_modules_mapping[k]
                         param_name = weight_name.replace(k, v)
-                        LOGGER.debug(
-                            f"Loading packed weight [{weight_name}] into module [{param_name}] with mapping {packed_modules_mapping[k]}."
-                        )
                         param = model.get_parameter(param_name)
+                        LOGGER.debug(
+                            f"Loading packed weight [{weight_name},{f.get_tensor(weight_name).shape}] into module [{param_name},{param.shape}] with mapping {packed_modules_mapping[k]}."
+                        )
                         weight_loader = getattr(param, "weight_loader")
                         weight_loader(param, f.get_tensor(weight_name), shard_id)
                         break
@@ -42,16 +42,17 @@ def load_model(model: nn.Module, path: str):
                     for k in modules_mapping:
                         if k in weight_name:
                             param_name = weight_name.replace(k, modules_mapping[k])
+                            param = model.get_parameter(param_name)
                             LOGGER.debug(
-                                f"Loading weight [{weight_name}] into module [{param_name}] with mapping ({k},{modules_mapping[k]})."
+                                f"Loading weight [{weight_name},{f.get_tensor(weight_name).shape}] into module [{param_name},{param.shape}] with mapping ({k},{modules_mapping[k]})."
                             )
                             break
                     else:
                         param_name = weight_name
+                        param = model.get_parameter(param_name)
                         LOGGER.debug(
-                            f"Loading weight [{weight_name}] into module [{param_name}] without mapping."
+                            f"Loading weight [{weight_name},{f.get_tensor(weight_name).shape}] into module [{param_name},{param.shape}] without mapping."
                         )
-                    param = model.get_parameter(param_name)
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
                     )

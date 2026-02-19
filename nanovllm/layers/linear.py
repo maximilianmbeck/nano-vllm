@@ -179,7 +179,8 @@ class QKVOIFParallelLinear(ColumnParallelLinear):
         self.num_heads = divide(num_heads_total, tp_size)
         self.head_size_v = head_size_v
         self.head_size_qk = head_size_qk or head_size_v
-        output_size = self.num_heads * (
+        # IMPORTANT: global size here; ColumnParallelLinear will shard by tp_size.
+        output_size = num_heads_total * (
             self.head_size_qk * 2  # q and k
             + self.head_size_v * 2  # v and o gate
             + 2  # i gate and f gate

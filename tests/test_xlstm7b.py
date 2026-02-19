@@ -2,6 +2,7 @@ import json
 import logging
 from dataclasses import asdict
 
+import numpy as np
 import pytest
 import torch
 
@@ -20,6 +21,7 @@ except ImportError:
     raise ImportError("Please install xlstm package to run the xLSTM large tests.")
 
 from .utils.check_diffs import check_diffs_logits
+from .utils.model_forward import compute_logit_diffs_for_tp
 
 LOGGER = logging.getLogger(__name__)
 
@@ -39,17 +41,9 @@ def create_sequences_and_positions(
     return torch.cat(seqs), torch.tensor(positions), cu_seqlens, max_seqlen, seqs
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU.")
-def test_xlstm_large__xlstm_ref_logit_match__no_tp(
-    test_output_folder,
-    test_session_folder,  # Does logger setup and provides a unique folder for this test session
-    seq_lens: list = [2, 17, 5],
-    dtype_string: str = "float16",
-    overwrite_checkpoints: bool = True,
-) -> None:
-    torch.manual_seed(42)
-
-    checkpoint_folder = test_output_folder / "xlstm_large_checkpoints/logit_match/"
+def instantiate_xlstm_large_ref_model(
+    config: xLSTMLargeConfigRef, overwrite_checkpoints: bool, checkpoint_folder: str
+) -> tuple[xLSTMLargeRef, xLSTMLargeConfigRef]:
     if checkpoint_folder.exists() and not overwrite_checkpoints:
         # Load the config
         with open(checkpoint_folder / "config.json") as f:
@@ -57,21 +51,7 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
         xlstm_ref_config = xLSTMLargeConfigRef(**config_dict)
     else:
         # Define model configuration
-        xlstm_ref_config = xLSTMLargeConfigRef(
-            embedding_dim=1024,
-            num_heads=4,
-            num_blocks=1,
-            vocab_size=2048,
-            return_last_states=True,
-            mode="inference",
-            chunkwise_kernel="chunkwise--triton_limit_chunk",  # xl_chunk == TFLA kernels
-            sequence_kernel="native_sequence__triton",
-            step_kernel="triton",
-            weight_mode="single",
-            qk_dim_factor=0.5,
-            v_dim_factor=1.0,
-            chunk_size=64,
-        )
+        xlstm_ref_config = config
     # Instantiate xLSTM large reference model
     xlstm_ref = xLSTMLargeRef(xlstm_ref_config)
     LOGGER.info(
@@ -86,15 +66,48 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
     else:
         save_model(checkpoint_folder, xlstm_ref, exist_ok=overwrite_checkpoints)
 
+    return xlstm_ref, xlstm_ref_config
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU.")
+def test_xlstm_large__xlstm_ref_logit_match__no_tp(
+    test_output_folder,
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+    seq_lens: list = [2, 17, 5],
+    dtype_string: str = "float16",
+    overwrite_checkpoints: bool = True,
+) -> None:
+    torch.manual_seed(42)
+    checkpoint_folder = test_output_folder / "xlstm_large_checkpoints/logit_match/"
+    xlstm_ref, xlstm_ref_config = instantiate_xlstm_large_ref_model(
+        config=xLSTMLargeConfigRef(
+            embedding_dim=1024,
+            num_heads=4,
+            num_blocks=1,
+            vocab_size=2048,
+            return_last_states=True,
+            mode="inference",
+            chunkwise_kernel="chunkwise--triton_limit_chunk",  # xl_chunk == TFLA kernels
+            sequence_kernel="native_sequence__triton",
+            step_kernel="triton",
+            weight_mode="single",
+            qk_dim_factor=0.5,
+            v_dim_factor=1.0,
+            chunk_size=64,
+        ),
+        overwrite_checkpoints=overwrite_checkpoints,
+        checkpoint_folder=checkpoint_folder,
+    )
+
     # Create random input sequences
     input_ids, positions, cu_seqlens, max_seqlen, seq_list = (
         create_sequences_and_positions(seq_lens, vocab_size=xlstm_ref_config.vocab_size)
     )
 
-    dtype = getattr(torch, dtype_string)
-    xlstm_ref.to(device="cuda", dtype=dtype)
     # Run the model and get reference logits
     # Run each sequence in a separate forward pass with batch_size 1
+    dtype = getattr(torch, dtype_string)
+    xlstm_ref.to(device="cuda", dtype=dtype)
     ref_logits_list = []
     for seq in seq_list:
         with torch.no_grad():
@@ -119,7 +132,6 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
     LOGGER.info("Running nano vLLM xLSTM large model...")
     xlstm_large.to(device="cuda", dtype=dtype)
 
-    # Compare the logits with the reference logits
     input_ids = input_ids.to(device="cuda", dtype=torch.int64, non_blocking=True)
     positions = positions.to(device="cuda", dtype=torch.int64, non_blocking=True)
     cu_seqlens = cu_seqlens.to(device="cuda", dtype=torch.int32, non_blocking=True)
@@ -136,6 +148,7 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
 
     LOGGER.info(f"Nano vLLM logits computed. Shape: {logits.shape}")
 
+    # Compare the logits with the reference logits
     ref_logits = torch.cat(ref_logits_list, dim=0)
     assert logits.shape == ref_logits.shape, (
         f"Logits shape mismatch: got {logits.shape}, expected {ref_logits.shape}"
@@ -150,3 +163,87 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
         log_to_console=True,
         msg=f"Logit differences between nano vLLM xLSTM large and reference implementation with dtype {dtype_string}",
     )
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2,
+    reason="Requires at least 2 GPUs for tensor parallelism",
+)
+def test_xlstm_large_logits_tp(
+    test_output_folder,
+    test_session_folder,
+    tp_size: int = 2,
+    seq_lens: list = [2, 17, 53],
+    overwrite_checkpoints: bool = True,
+):
+
+    if tp_size > torch.cuda.device_count():
+        pytest.skip(
+            f"tp_size={tp_size} > gpu_count={torch.cuda.device_count()}, skipping tp_size={tp_size}"
+        )
+
+    torch.manual_seed(42)
+    checkpoint_folder = test_output_folder / "xlstm_large_checkpoints/logit_match_tp/"
+
+    LOGGER.info("Creating reference model and checkpoint...")
+    # Create reference model and checkpoint
+    xlstm_ref, xlstm_ref_config = instantiate_xlstm_large_ref_model(
+        config=xLSTMLargeConfigRef(
+            embedding_dim=1024,
+            num_heads=8,
+            num_blocks=1,
+            vocab_size=2048,
+            return_last_states=True,
+            mode="inference",
+            chunkwise_kernel="chunkwise--triton_limit_chunk",  # xl_chunk == TFLA kernels
+            sequence_kernel="native_sequence__triton",
+            step_kernel="triton",
+            weight_mode="single",
+            qk_dim_factor=0.5,
+            v_dim_factor=1.0,
+            chunk_size=64,
+        ),
+        overwrite_checkpoints=overwrite_checkpoints,
+        checkpoint_folder=checkpoint_folder,
+    )
+
+    # Create nano vLLM model with the same config
+    xlstm_large_config = create_xlstm_large_model_config(asdict(xlstm_ref_config))
+
+    # Create random input sequences
+    input_ids, positions, cu_seqlens, max_seqlen, seq_list = (
+        create_sequences_and_positions(seq_lens, vocab_size=xlstm_ref_config.vocab_size)
+    )
+
+    # Compute logit differences between tp_size=1 and tp_size with different dtypes
+    dtype_strings = ["float16", "bfloat16"]
+    dtype_tolerances = {
+        "float16": {"atol": 5e-3, "rtol": 3e-2},
+        "bfloat16": {"atol": 1e-2, "rtol": 3e-2},
+        None: {"atol": 1e-2, "rtol": 1e-3},
+    }
+
+    metrics_results = compute_logit_diffs_for_tp(
+        model_specifier="xlstm_large",
+        model_config=xlstm_large_config,
+        model_checkpoint=checkpoint_folder,
+        input_ids=input_ids,
+        positions=positions,
+        cu_seqlens_qk=cu_seqlens,
+        max_seqlen_qk=max_seqlen,
+        tp_size=tp_size,
+        dtype_strings=dtype_strings,
+        dtype_tolerances=dtype_tolerances,
+    )
+
+    if tp_size == 2:
+        np.testing.assert_allclose(
+            metrics_results["float16"]["topk-1_index_match"], 1.0, rtol=1e-3
+        )
+        np.testing.assert_allclose(
+            metrics_results["float16"]["topk-5_index_match"], 1.0, rtol=1e-3
+        )
+        np.testing.assert_allclose(
+            metrics_results["bfloat16"]["topk-1_index_match"], 1.0, rtol=1e-3
+        )
+        assert metrics_results["bfloat16"]["topk-5_index_match"] > 0.836

@@ -87,13 +87,20 @@ class mLSTMCell(nn.Module):
         tp_size: int | None = None,
     ) -> None:
         super().__init__()
-        self.num_heads_per_tp = divide(config.num_heads, tp_size)
+        self.num_heads_total = config.num_heads
+        self.num_heads = (
+            divide(self.num_heads_total, tp_size)
+            if tp_size is not None
+            else self.num_heads_total
+        )
         self.ifgate_soft_cap = SoftCap(config.gate_soft_cap)
         self.mlstm_backend = mLSTMBackend(config.mlstm_backend)
         self.norm_multihead = MultiHeadLayerNorm(
-            num_heads=self.num_heads_per_tp,
+            num_heads=self.num_heads_total,
             head_size=config.head_size_v,
             eps=config.norm_eps,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
     def forward(
@@ -130,7 +137,7 @@ class mLSTMCell(nn.Module):
         N, num_heads, head_size_qk = q.shape
         head_size_v = v.shape[-1]
         assert k.shape == (N, num_heads, head_size_qk)
-        assert num_heads == self.num_heads_per_tp
+        assert num_heads == self.num_heads
 
         # TODO load from memory_state_cache using memory_state_table
         c_initial, n_initial, m_initial = None, None, None

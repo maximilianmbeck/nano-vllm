@@ -7,7 +7,7 @@ from torch import nn
 from nanovllm.layers.activation import SoftCap
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
-from nanovllm.layers.linear import QKVOIFParallelLinear, RowParallelLinear
+from nanovllm.layers.linear import QKVOIFParallelLinear, RowParallelLinear, divide
 from nanovllm.layers.mlstm_cell import mLSTMCell, mLSTMCellConfig
 from nanovllm.layers.normalization import RMSNorm
 from nanovllm.utils.context import get_context
@@ -107,11 +107,18 @@ class mLSTMLayer(nn.Module):
         )
         self.head_size_qk: int = config.head_size_qk
         self.head_size_v: int = config.head_size_v
-        self.num_heads: int = config.num_heads
+        self.num_heads_total: int = config.num_heads
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
+        self.num_heads = (
+            divide(self.num_heads_total, self.tp_size)
+            if self.tp_size is not None
+            else self.num_heads_total
+        )
 
         self.qkvoif_proj = QKVOIFParallelLinear(
             hidden_size=config.hidden_size,
-            num_heads_total=config.num_heads,
+            num_heads_total=self.num_heads_total,
             head_size_qk=config.head_size_qk,
             head_size_v=config.head_size_v,
             bias=True,  # bias is required for the i and f gates
@@ -123,7 +130,7 @@ class mLSTMLayer(nn.Module):
         self.ogate_act_fn = nn.Sigmoid()
         self.mlstm_cell = mLSTMCell(config, tp_rank=tp_rank, tp_size=tp_size)
         self.out_proj = RowParallelLinear(
-            input_size=(config.head_size_v * config.num_heads),
+            input_size=(config.head_size_v * self.num_heads_total),
             output_size=config.hidden_size,
             bias=config.use_bias,
             tp_rank=tp_rank,
@@ -333,6 +340,9 @@ class xLSTMLargeForCausalLM(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         logits = self.lm_head(hidden_states)
+        if logits is None:
+            # For TP ranks > 0
+            return None
         logits = self.logit_soft_cap(logits)
         return logits
 
