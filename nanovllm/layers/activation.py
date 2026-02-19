@@ -41,3 +41,6 @@ class SoftCap(nn.Module):
         if self.cap_value is None:
             return x
         return soft_cap(x, self.cap_value)
+
+    def extra_repr(self) -> str:
+        return f"cap_value={self.cap_value}"

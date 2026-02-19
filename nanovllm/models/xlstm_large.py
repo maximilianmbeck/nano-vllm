@@ -4,6 +4,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from nanovllm.layers.activation import SoftCap
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
 from nanovllm.layers.linear import QKVOIFParallelLinear, RowParallelLinear
@@ -244,7 +245,6 @@ class xLSTMLargeBlock(nn.Module):
         # MLP / FFN
         hidden_states, residual = self.norm_ffn(hidden_states, residual)
         hidden_states = self.ffn(hidden_states)
-
         return hidden_states, residual
 
 
@@ -280,7 +280,7 @@ class xLSTMLargeModel(nn.Module):
         for block in self.blocks:
             hidden_states, residual = block(positions, hidden_states, residual)
 
-        hidden_states = self.norm_out(hidden_states)
+        hidden_states, _ = self.norm_out(hidden_states, residual)
 
         return hidden_states
 
@@ -317,6 +317,7 @@ class xLSTMLargeForCausalLM(nn.Module):
         self.lm_head = ParallelLMHead(
             config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
         )
+        self.logit_soft_cap = SoftCap(config.output_logit_soft_cap)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.backbone.embed_tokens.weight.data
 
@@ -331,7 +332,9 @@ class xLSTMLargeForCausalLM(nn.Module):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        return self.lm_head(hidden_states)
+        logits = self.lm_head(hidden_states)
+        logits = self.logit_soft_cap(logits)
+        return logits
 
 
 def create_xlstm_large_model_config(config_dict: dict[str, Any]) -> xLSTMLargeConfig:

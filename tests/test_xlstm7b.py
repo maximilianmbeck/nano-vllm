@@ -17,7 +17,7 @@ try:
     from xlstm.xlstm_large.model import xLSTMLargeConfig as xLSTMLargeConfigRef
 
 except ImportError:
-    raise ImportError("Please install xlatm package to run the xLSTM large tests.")
+    raise ImportError("Please install xlstm package to run the xLSTM large tests.")
 
 from .utils.check_diffs import check_diffs_logits
 
@@ -40,11 +40,11 @@ def create_sequences_and_positions(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU.")
-def test_xlstm_large__xlstm_ref_logit_match(
+def test_xlstm_large__xlstm_ref_logit_match__no_tp(
     test_output_folder,
-    test_session_folder,
-    seq_lens: list = [3],
-    dtype_string: str = "bfloat16",
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+    seq_lens: list = [2, 17, 5],
+    dtype_string: str = "float16",
     overwrite_checkpoints: bool = True,
 ) -> None:
     torch.manual_seed(42)
@@ -58,17 +58,17 @@ def test_xlstm_large__xlstm_ref_logit_match(
     else:
         # Define model configuration
         xlstm_ref_config = xLSTMLargeConfigRef(
-            embedding_dim=32,
-            num_heads=1,
+            embedding_dim=1024,
+            num_heads=4,
             num_blocks=1,
-            vocab_size=32,
+            vocab_size=2048,
             return_last_states=True,
             mode="inference",
             chunkwise_kernel="chunkwise--triton_limit_chunk",  # xl_chunk == TFLA kernels
             sequence_kernel="native_sequence__triton",
             step_kernel="triton",
             weight_mode="single",
-            qk_dim_factor=1.0,
+            qk_dim_factor=0.5,
             v_dim_factor=1.0,
             chunk_size=64,
         )
@@ -93,7 +93,6 @@ def test_xlstm_large__xlstm_ref_logit_match(
 
     dtype = getattr(torch, dtype_string)
     xlstm_ref.to(device="cuda", dtype=dtype)
-
     # Run the model and get reference logits
     # Run each sequence in a separate forward pass with batch_size 1
     ref_logits_list = []
@@ -147,7 +146,7 @@ def test_xlstm_large__xlstm_ref_logit_match(
         logits_test=logits,
         atol=1e-2,
         rtol=3e-2,
-        assert_close=False,
+        assert_close=True,
         log_to_console=True,
         msg=f"Logit differences between nano vLLM xLSTM large and reference implementation with dtype {dtype_string}",
     )

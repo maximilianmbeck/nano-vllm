@@ -169,7 +169,6 @@ class mLSTMCell(nn.Module):
             m_initial=m_initial,
             mode="inference",
         )  # h: (bsz, num_heads, max_seqlen, head_size_v)
-        print("h.shape", h.shape)
         h = h.transpose(1, 2)  # (bsz, max_seqlen, num_heads, head_size_v)
         h = self.norm_multihead(h)  # (bsz, max_seqlen, num_heads * head_size_v)
 
