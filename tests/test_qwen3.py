@@ -171,6 +171,7 @@ def test_qwen3_logits_tp(
         tp_size=tp_size,
         dtype_strings=dtype_strings,
         dtype_tolerances=dtype_tolerances,
+        logfile=test_session_folder / "pytest.log",
     )
 
     if tp_size == 2:

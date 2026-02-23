@@ -29,7 +29,7 @@ def test_session_folder() -> Path:
     stdout_handler = logging.StreamHandler(sys.stdout)
     logging.basicConfig(
         handlers=[file_handler, stdout_handler],
-        format="%(asctime)s %(levelname)s %(message)s",
+        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
         level=os.environ.get("LOG_LEVEL", logging.INFO),
         force=True,
     )

@@ -16,6 +16,21 @@ from .check_diffs import check_diffs_logits, logit_diff_log_str
 LOGGER = logging.getLogger(__name__)
 
 
+def create_sequences_and_positions(
+    lengths: list[int], vocab_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, list[torch.Tensor]]:
+    """Create sequences and positions for variable-length inputs."""
+    seqs = []
+    positions = []
+    for length in lengths:
+        seq = torch.randint(low=0, high=vocab_size, size=(length,))
+        seqs.append(seq)
+        positions.extend(range(length))
+    cu_seqlens = torch.tensor([0] + lengths).cumsum(0)
+    max_seqlen = max(lengths)
+    return torch.cat(seqs), torch.tensor(positions), cu_seqlens, max_seqlen, seqs
+
+
 def load_and_run_model(
     model_specifier: str,
     model_config: Any,
@@ -183,6 +198,7 @@ def compute_logit_diffs_for_tp(
         "bfloat16": {"atol": 1e-2, "rtol": 3e-2},
         None: {"atol": 1e-2, "rtol": 1e-3},
     },
+    logfile: str | None = None,
 ) -> None:
     metrics_results = {}
 
@@ -202,6 +218,7 @@ def compute_logit_diffs_for_tp(
             model_dtype_override=(
                 getattr(torch, dtype_str) if dtype_str is not None else None
             ),
+            logfile=logfile,
         )
         LOGGER.info(f"Running model with TP={tp_size} and dtype override: {dtype_str}")
         # Run test target with tp_size
@@ -217,6 +234,7 @@ def compute_logit_diffs_for_tp(
             model_dtype_override=(
                 getattr(torch, dtype_str) if dtype_str is not None else None
             ),
+            logfile=logfile,
         )
 
         diff_metrics = check_diffs_logits(

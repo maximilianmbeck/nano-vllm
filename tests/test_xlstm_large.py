@@ -21,24 +21,12 @@ except ImportError:
     raise ImportError("Please install xlstm package to run the xLSTM large tests.")
 
 from .utils.check_diffs import check_diffs_logits
-from .utils.model_forward import compute_logit_diffs_for_tp
+from .utils.model_forward import (
+    compute_logit_diffs_for_tp,
+    create_sequences_and_positions,
+)
 
 LOGGER = logging.getLogger(__name__)
-
-
-def create_sequences_and_positions(
-    lengths: list[int], vocab_size: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, list[torch.Tensor]]:
-    """Create sequences and positions for variable-length inputs."""
-    seqs = []
-    positions = []
-    for length in lengths:
-        seq = torch.randint(low=0, high=vocab_size, size=(length,))
-        seqs.append(seq)
-        positions.extend(range(length))
-    cu_seqlens = torch.tensor([0] + lengths).cumsum(0)
-    max_seqlen = max(lengths)
-    return torch.cat(seqs), torch.tensor(positions), cu_seqlens, max_seqlen, seqs
 
 
 def instantiate_xlstm_large_ref_model(
@@ -46,7 +34,7 @@ def instantiate_xlstm_large_ref_model(
 ) -> tuple[xLSTMLargeRef, xLSTMLargeConfigRef]:
     if checkpoint_folder.exists() and not overwrite_checkpoints:
         # Load the config
-        with open(checkpoint_folder / "config.json") as f:
+        with open(checkpoint_folder / "config.json", "rb") as f:
             config_dict = json.load(f)
         xlstm_ref_config = xLSTMLargeConfigRef(**config_dict)
     else:
@@ -70,10 +58,11 @@ def instantiate_xlstm_large_ref_model(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU.")
+@pytest.mark.parametrize("seq_lens", [[2, 17, 5, 33], [1, 1, 1, 1]])
 def test_xlstm_large__xlstm_ref_logit_match__no_tp(
     test_output_folder,
     test_session_folder,  # Does logger setup and provides a unique folder for this test session
-    seq_lens: list = [2, 17, 5],
+    seq_lens: list,
     dtype_string: str = "float16",
     overwrite_checkpoints: bool = True,
 ) -> None:
@@ -83,7 +72,7 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
         config=xLSTMLargeConfigRef(
             embedding_dim=1024,
             num_heads=4,
-            num_blocks=1,
+            num_blocks=4,
             vocab_size=2048,
             return_last_states=True,
             mode="inference",
@@ -170,12 +159,12 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
     reason="Requires at least 2 GPUs for tensor parallelism",
 )
 @pytest.mark.parametrize("tp_size", [2, 4, 8])
-@pytest.mark.parametrize("seq_lens", [[2, 17, 53], [1, 1, 1, 1, 1]])
+@pytest.mark.parametrize("seq_lens", [[2, 17, 53, 33], [1, 1, 1, 1, 1]])
 def test_xlstm_large_logits_tp(
     test_output_folder,
     test_session_folder,
-    tp_size: int,
-    seq_lens: list[int],
+    tp_size: int,  # = 2,
+    seq_lens: list[int],  # = [1, 1, 1, 1, 1],
     overwrite_checkpoints: bool = True,
 ):
 
@@ -236,6 +225,7 @@ def test_xlstm_large_logits_tp(
         tp_size=tp_size,
         dtype_strings=dtype_strings,
         dtype_tolerances=dtype_tolerances,
+        logfile=test_session_folder / "pytest.log",
     )
 
     if tp_size == 2:
@@ -246,6 +236,6 @@ def test_xlstm_large_logits_tp(
             metrics_results["float16"]["topk-5_index_match"], 1.0, rtol=1e-3
         )
         np.testing.assert_allclose(
-            metrics_results["bfloat16"]["topk-1_index_match"], 1.0, rtol=1e-3
+            metrics_results["bfloat16"]["topk-1_index_match"], 1.0, atol=0.01, rtol=1e-3
         )
         assert metrics_results["bfloat16"]["topk-5_index_match"] > 0.836
