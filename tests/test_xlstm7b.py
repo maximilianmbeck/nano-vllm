@@ -169,11 +169,13 @@ def test_xlstm_large__xlstm_ref_logit_match__no_tp(
     torch.cuda.device_count() < 2,
     reason="Requires at least 2 GPUs for tensor parallelism",
 )
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("seq_lens", [[2, 17, 53], [1, 1, 1, 1, 1]])
 def test_xlstm_large_logits_tp(
     test_output_folder,
     test_session_folder,
-    tp_size: int = 2,
-    seq_lens: list = [2, 17, 53],
+    tp_size: int,
+    seq_lens: list[int],
     overwrite_checkpoints: bool = True,
 ):
 
