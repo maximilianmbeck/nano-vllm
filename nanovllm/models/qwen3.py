@@ -59,12 +59,14 @@ class Qwen3Attention(nn.Module):
             tp_rank=tp_rank,
             tp_size=tp_size,
         )
+        assert rope_scaling is None, (
+            "Rope scaling is not supported in Qwen3Attention currently, please set rope_scaling to None."
+        )
         self.rotary_emb = get_rope(
-            self.head_dim,
-            rotary_dim=self.head_dim,
-            max_position=max_position,
-            base=rope_theta,
-            rope_scaling=rope_scaling,
+            head_size=self.head_dim,
+            max_position_embeddings=max_position,
+            rope_theta=rope_theta,
+            rope_type="default",
         )
         self.attn = Attention(
             self.num_heads,

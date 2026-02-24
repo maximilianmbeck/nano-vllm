@@ -83,7 +83,9 @@ def test_qwen3_0_6b_generation_greedy_match(examples_qwen3_0_6B):
     torch.cuda.device_count() < 2,
     reason="Requires at least 2 GPUs for tensor parallelism",
 )
-@pytest.mark.skip(reason="This test currently fails, needs investigation and fixing.")
+@pytest.mark.skip(
+    reason="This test currently fails, needs investigation and fixing. Seems like inference is not deterministic with tp_size=2, which is unexpected. Needs investigation."
+)
 def test_qwen3_0_6b_generation_greedy_match_tp2(examples_qwen3_0_6B):
 
     llm, tokenizer = setup_qwen3_0_6b(tp_size=2)
