@@ -2,6 +2,7 @@ import math
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
+from threading import Lock
 
 import torch
 from torch import nn
@@ -141,30 +142,35 @@ class RotaryEmbedding(nn.Module):
         return query, key
 
 
-@lru_cache(1)
-def get_rope(
-    head_size: int,
-    rope_theta: float,
-    max_position_embeddings: int = 4096 * 32,
-    rope_type: str = "default",
-    factor: float | None = None,
-    low_freq_factor: float | None = None,
-    high_freq_factor: float | None = None,
-    original_max_position_embeddings: int | None = None,
-):
-    config = RotaryEmbeddingConfig(
-        head_size=head_size,
-        rope_theta=rope_theta,
-        max_position_embeddings=max_position_embeddings,
-        rope_type=rope_type,
-        extra_args={
-            "factor": factor,
-            "low_freq_factor": low_freq_factor,
-            "high_freq_factor": high_freq_factor,
-            "original_max_position_embeddings": original_max_position_embeddings,
-        }
-        if rope_type == RotaryType.LLAMA3.value
-        else None,
+_ROPE_CACHE_LOCK = Lock()
+_ROPE_CACHE_KEY: tuple | None = None
+_ROPE_CACHE_VALUE: RotaryEmbedding | None = None
+
+
+def _rope_cache_key(config: RotaryEmbeddingConfig) -> tuple:
+    extra_args_key = (
+        tuple(sorted(config.extra_args.items()))
+        if config.extra_args is not None
+        else None
     )
-    rotary_emb = RotaryEmbedding(config)
-    return rotary_emb
+    return (
+        config.head_size,
+        config.rope_theta,
+        config.rope_type,
+        config.max_position_embeddings,
+        extra_args_key,
+    )
+
+
+# We want to avoid recreating the positional embedding cache for every attention layer, as it can be expensive to compute. Therefore, we use a global cache with a lock to store the most recently used rotary embedding. The get_rope function will check the cache before creating a new rotary embedding,
+# and will update the cache if a new one is created.
+def get_rope(config: RotaryEmbeddingConfig) -> RotaryEmbedding:
+    global _ROPE_CACHE_KEY, _ROPE_CACHE_VALUE
+    key = _rope_cache_key(config)
+    with _ROPE_CACHE_LOCK:
+        if _ROPE_CACHE_KEY == key and _ROPE_CACHE_VALUE is not None:
+            return _ROPE_CACHE_VALUE
+        rope = RotaryEmbedding(config)
+        _ROPE_CACHE_KEY = key
+        _ROPE_CACHE_VALUE = rope
+        return rope

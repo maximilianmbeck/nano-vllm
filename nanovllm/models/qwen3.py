@@ -11,7 +11,7 @@ from nanovllm.layers.linear import (
     RowParallelLinear,
 )
 from nanovllm.layers.normalization import RMSNorm
-from nanovllm.layers.rotary_embedding import get_rope
+from nanovllm.layers.rotary_embedding import RotaryEmbeddingConfig, get_rope
 
 
 class Qwen3Attention(nn.Module):
@@ -63,10 +63,12 @@ class Qwen3Attention(nn.Module):
             "Rope scaling is not supported in Qwen3Attention currently, please set rope_scaling to None."
         )
         self.rotary_emb = get_rope(
-            head_size=self.head_dim,
-            max_position_embeddings=max_position,
-            rope_theta=rope_theta,
-            rope_type="default",
+            RotaryEmbeddingConfig(
+                head_size=self.head_dim,
+                max_position_embeddings=max_position,
+                rope_theta=rope_theta,
+                rope_type="default",
+            )
         )
         self.attn = Attention(
             self.num_heads,
