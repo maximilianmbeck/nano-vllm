@@ -121,7 +121,6 @@ class mLSTMLayer(nn.Module):
             num_heads_total=self.num_heads_total,
             head_size_qk=config.head_size_qk,
             head_size_v=config.head_size_v,
-            bias=True,  # bias is required for the i and f gates
             tp_rank=tp_rank,
             tp_size=tp_size,
         )
@@ -211,6 +210,7 @@ class xLSTMLargeBlock(nn.Module):
                 head_size_v=config.head_size_v,
                 head_size_qk=config.head_size_qk,
                 gate_soft_cap=config.gate_soft_cap,
+                use_post_mlstm_mh_norm=True,
                 use_bias=config.use_bias,
                 norm_eps=config.norm_eps,
                 mlstm_backend=mLSTMBackendConfig(

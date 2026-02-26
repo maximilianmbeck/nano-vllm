@@ -1,7 +1,6 @@
 import math
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
 from threading import Lock
 
 import torch

@@ -159,7 +159,8 @@ class QKVParallelLinear(ColumnParallelLinear):
 
 class QKVOIFParallelLinear(ColumnParallelLinear):
     """
-    A TP linear layer that merge the projection of q, k, v, o-gate pre-activation, i-gate pre-activation and f-gate pre-activation in LSTM into one matrix for better efficiency.
+    A TP linear layer that merges the projection of q, k, v, o-gate pre-activation, i-gate pre-activation
+    and f-gate pre-activation in xLSTMLarge into one matrix for better efficiency.
 
     Order of the merged output: [q_proj, k_proj, v_proj, ogate_preact_proj, igate_preact_proj, fgate_preact_proj]
     """
@@ -170,7 +171,6 @@ class QKVOIFParallelLinear(ColumnParallelLinear):
         num_heads_total: int,
         head_size_v: int,
         head_size_qk: int | None = None,
-        bias: bool = True,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ):
@@ -185,8 +185,9 @@ class QKVOIFParallelLinear(ColumnParallelLinear):
             + self.head_size_v * 2  # v and o gate
             + 2  # i gate and f gate
         )
+        # The bias is required for the i and f gates in xLSTMLarge, so we set bias to True unconditionally here.
         super().__init__(
-            hidden_size, output_size, bias, tp_rank=tp_rank, tp_size=tp_size
+            hidden_size, output_size, bias=True, tp_rank=tp_rank, tp_size=tp_size
         )
 
     def weight_loader(
@@ -227,6 +228,95 @@ class QKVOIFParallelLinear(ColumnParallelLinear):
             shard_size = self.num_heads * 1
             shard_offset = self.num_heads * (
                 self.head_size_qk * 2 + self.head_size_v * 2 + 1
+            )
+        param_data = param_data.narrow(self.tp_dim, shard_offset, shard_size)
+
+        loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
+        param_data.copy_(loaded_weight)
+
+
+class QKVIFBParallelLinear(ColumnParallelLinear):
+    """
+    A TP linear layer that merges the projection of q, k, v, i-gate pre-activation, f-gate pre-activation
+    and b-gate pre-activaten in xLSTMDistill into one matrix for better efficiency.
+
+    Order of the merged output: [q_proj, k_proj, v_proj, igate_preact_proj, fgate_preact_proj, bgate_preact_proj]
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        head_size: int,
+        num_heads_q_total: int,
+        num_heads_kv_total: int,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+    ) -> None:
+        tp_size = dist.get_world_size() if tp_size is None else tp_size
+        # Number of local TP rank heads:
+        self.num_heads_q = divide(num_heads_q_total, tp_size)
+        self.num_heads_kv = divide(num_heads_kv_total, tp_size)
+        self.hidden_size = hidden_size
+        self.head_size = head_size
+
+        # Global output size here; ColumnParallelLinear will shard by tp_size.
+        output_size = (
+            num_heads_q_total * head_size  # q
+            + num_heads_kv_total * head_size * 2  # k and v
+            + num_heads_q_total * 2  # i gate and f gate
+            + num_heads_q_total * 1  # b gate
+        )
+        # The bias is required for the i and f gates in xLSTMDistill, so we set bias to True unconditionally here.
+        super().__init__(
+            hidden_size, output_size, bias=True, tp_rank=tp_rank, tp_size=tp_size
+        )
+
+    def weight_loader(
+        self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str
+    ) -> None:
+        """
+        Select the tp the corresponding tp shard to the param data.
+        Args:
+            param: the parameter to load the weight shard into.
+            loaded_weight: the full weight tensor loaded from the checkpoint.
+            loaded_shard_id: a string in ["q", "k", "v", "i", "f", "b"] indicating whether the shard is for q, k, v, i-gate pre-activation,
+                f-gate pre-activation or b-gate pre-activation.
+        """
+        param_data = param.data
+        assert loaded_shard_id in ["q", "k", "v", "i", "f", "b"]
+
+        # Weight shard is of shape [output_size, input_size] or [output_size] for bias
+        # This works for bias and for weight because the tp_dim is 0.
+
+        # Select the correct shard of the local tp rank parameter weight according to the loaded_shard_id
+        if loaded_shard_id == "q":
+            shard_size = self.num_heads_q * self.head_size
+            shard_offset = 0
+        elif loaded_shard_id == "k":
+            shard_size = self.num_heads_kv * self.head_size
+            shard_offset = self.num_heads_q * self.head_size
+        elif loaded_shard_id == "v":
+            shard_size = self.num_heads_kv * self.head_size
+            shard_offset = (
+                self.num_heads_q * self.head_size + self.num_heads_kv * self.head_size
+            )
+        elif loaded_shard_id == "i":
+            shard_size = self.num_heads_q * 1
+            shard_offset = (
+                self.num_heads_q * self.head_size
+                + 2 * self.num_heads_kv * self.head_size
+            )
+        elif loaded_shard_id == "f":
+            shard_size = self.num_heads_q * 1
+            shard_offset = (
+                self.num_heads_q * (self.head_size + 1)
+                + 2 * self.num_heads_kv * self.head_size
+            )
+        elif loaded_shard_id == "b":
+            shard_size = self.num_heads_q * 1
+            shard_offset = (
+                self.num_heads_q * (self.head_size + 2)
+                + 2 * self.num_heads_kv * self.head_size
             )
         param_data = param_data.narrow(self.tp_dim, shard_offset, shard_size)
 

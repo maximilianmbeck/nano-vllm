@@ -2,7 +2,7 @@ import torch
 from torch import nn
 
 
-class HeadwiseLinear(nn.Module):
+class HeadwiseParallelLinear(nn.Module):
     """Per-head linear projection."""
 
     def __init__(
@@ -13,8 +13,13 @@ class HeadwiseLinear(nn.Module):
         bias: bool = True,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ) -> None:
         super().__init__()
+        self.tp_dim = 0  # We will shard along the head dimension
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
         self.in_features = in_features
         self.out_features = out_features
         self.num_heads = num_heads
@@ -30,6 +35,16 @@ class HeadwiseLinear(nn.Module):
             )
         else:
             self.bias = None
+
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        # param shape: (num_heads_local, in_features, out_features)
+        # loaded_weight shape: (num_heads_total, in_features, out_features)
+        param_data = param.data
+        num_heads_local = param_data.size(self.tp_dim)
+        start_idx = self.tp_rank * num_heads_local
+        loaded_weight = loaded_weight.narrow(self.tp_dim, start_idx, num_heads_local)
+        with torch.no_grad():
+            param_data.copy_(loaded_weight)
 
     def reset_parameters(self, init_method: str = "zeros") -> None:
         if init_method == "zeros":
@@ -47,13 +62,12 @@ class HeadwiseLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # input x shape: [..., num_heads, input_features]
-
         # y = torch.matmul(x, self.weight)
         y = torch.einsum("...hd, hdf -> ...hf", x, self.weight)
-        print(f"x shape: {x.shape}")
-        print(f"weight shape: {self.weight.shape}")
-        print(f"y shape after matmul: {y.shape}")
-        print(f"bias shape: {self.bias.shape if self.bias is not None else None}")
+        # print(f"x shape: {x.shape}")
+        # print(f"weight shape: {self.weight.shape}")
+        # print(f"y shape after matmul: {y.shape}")
+        # print(f"bias shape: {self.bias.shape if self.bias is not None else None}")
         if self.bias is not None:
             bias = self.bias
             # Make bias rank-compatible with y for arbitrary leading dims
@@ -100,7 +114,7 @@ class GateProjB(nn.Module):
             bias=False,
             **factory_kwargs,
         )
-        self.bgate_preact = HeadwiseLinear(
+        self.bgate_preact = HeadwiseParallelLinear(
             in_features=3 * head_size,
             out_features=1,
             num_heads=num_heads_q,

@@ -29,6 +29,8 @@ class mLSTMCellConfig:
     """Embedding dimension of the model."""
     num_heads: int
     """Number of heads."""
+    use_post_mlstm_mh_norm: bool = True
+    """Whether to use multi-head layer normalization after the mLSTM cell."""
     use_bias: bool = False
     """Whether to use bias in linear layers."""
     norm_eps: float = 1e-6
@@ -93,15 +95,18 @@ class mLSTMCell(nn.Module):
             if tp_size is not None
             else self.num_heads_total
         )
+        self.config = config
         self.ifgate_soft_cap = SoftCap(config.gate_soft_cap)
         self.mlstm_backend = mLSTMBackend(config.mlstm_backend)
-        self.norm_multihead = MultiHeadLayerNorm(
-            num_heads=self.num_heads_total,
-            head_size=config.head_size_v,
-            eps=config.norm_eps,
-            tp_rank=tp_rank,
-            tp_size=tp_size,
-        )
+        self.norm_multihead: MultiHeadLayerNorm | None = None
+        if config.use_post_mlstm_mh_norm:
+            self.norm_multihead = MultiHeadLayerNorm(
+                num_heads=self.num_heads_total,
+                head_size=config.head_size_v,
+                eps=config.norm_eps,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+            )
 
     def forward(
         self,
@@ -177,7 +182,12 @@ class mLSTMCell(nn.Module):
             mode="inference",
         )  # h: (bsz, num_heads, max_seqlen, head_size_v)
         h = h.transpose(1, 2)  # (bsz, max_seqlen, num_heads, head_size_v)
-        h = self.norm_multihead(h)  # (bsz, max_seqlen, num_heads * head_size_v)
+        if self.norm_multihead is not None:
+            h = self.norm_multihead(h)  # (bsz, max_seqlen, num_heads * head_size_v)
+        else:
+            h = h.reshape(
+                h.shape[0], h.shape[1], self.config.hidden_size
+            )  # (bsz, max_seqlen, num_heads * head_size_v)
 
         # Reorganize to (total_toks, num_heads * head_size_v)
         out = batch_to_seqs(h, cu_seqlens)  # (total_toks, num_heads * head_size_v)

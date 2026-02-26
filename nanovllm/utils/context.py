@@ -28,8 +28,9 @@ class Context:
     context_lens: torch.Tensor | None = None  # (N_seqs,)
 
     # The block ids / idxes for per sequence. -1 is padding. Used for prefill and decode with prefix cache.
-    # Assumes a kv_cache of shape (N_kv_cache_slots, block_size, num_kv_heads, head_dim), the block_ids index into the N_kv_cache_slots dimension of the kv cache.
-    block_tables: torch.Tensor | None = None  # (N_seqs, max_num_blocks_per seq)
+    # Assumes a kv_cache of shape (N_kv_cache_slots, block_size, num_kv_heads, head_dim),
+    # the block_ids index into the N_kv_cache_slots dimension of the kv cache.
+    block_tables: torch.Tensor | None = None  # (N_seqs, max_num_blocks_per_seq)
 
     # Whether to return all logits for all tokens in the input sequence, or only the last token.
     # Used for correctness testing.

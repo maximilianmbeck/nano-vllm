@@ -75,11 +75,14 @@ class Attention(nn.Module):
         self.head_dim = head_dim
         self.scale = scale
         self.num_kv_heads = num_kv_heads
+        # The kv cache is allocated in the ModelRunner in the allocate_kv_cache method
         self.k_cache = self.v_cache = torch.tensor(
             []
         )  # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_dim)
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
         # shape q: (N, num_heads, head_dim), kv: (N, num_kv_heads, head_dim)
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
