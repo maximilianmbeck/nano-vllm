@@ -22,7 +22,14 @@ class Context:
     max_seqlen_k: int = 0
 
     # Mapping between the actual cache slot indices in the allocated kv cache and the tokens in the input sequence.
-    # Each element in the slot_mapping tensor corresponds to a token in the input sequence, and its value is the index of the cache slot in the kv cache where the key/value for that token is stored.
+    # Each element in the slot_mapping tensor corresponds to a token in the input sequence.
+    # The element value in the slot mapping tensor is the index of the cache slot in the kv cache where the key/value for that token is stored.
+    # Important: The slot mapping is a per-token mapping, which means that for a sequence of tokens, we have a corresponding sequence of cache slot indices
+    # indicating where the key/value for each token is stored in the kv cache.
+    # The indices go beyond a single block.
+    # Example for two sequences:
+    # slot_mapping = [  0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10, 256, 257, 258,
+    #                 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272],
     slot_mapping: torch.Tensor | None = None  # (N_tokens,)
     # The actual sequence lengths for each sequence in the batch. Used for decode (with a single query) with prefix cache.
     context_lens: torch.Tensor | None = None  # (N_seqs,)
