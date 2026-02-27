@@ -156,7 +156,7 @@ class xLSTMAttentionSWALayer(nn.Module):
             tp_size=tp_size,
         )
         self.rope = get_rope(config=config_rope)
-        self.attn_swa = SWA(config=config_swa)
+        self.attn_swa = SWA(config=config_swa, tp_rank=tp_rank, tp_size=tp_size)
 
         self.q_head_proj = HeadwiseParallelLinear(
             in_features=self.head_size,

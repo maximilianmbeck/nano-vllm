@@ -117,9 +117,6 @@ class mLSTMCell(nn.Module):
         assert k.shape == (N, num_heads, head_size_qk)
         assert num_heads == self.num_heads
 
-        # TODO load from memory_state_cache using memory_state_table
-        c_initial, n_initial, m_initial = None, None, None
-
         # Apply soft cap to the gate pre-activations
         i = self.ifgate_soft_cap(i)
         f = self.ifgate_soft_cap(f)
@@ -142,6 +139,8 @@ class mLSTMCell(nn.Module):
         f_backend = seqs_to_batch(f, cu_seqlens, max_seqlen, pad_value=25.0).transpose(
             1, 2
         )
+        # TODO load from memory_state_cache using memory_state_table
+        c_initial, n_initial, m_initial = None, None, None
 
         h, (c_last, n_last, m_last) = self.mlstm_backend(
             q_backend,
@@ -154,17 +153,17 @@ class mLSTMCell(nn.Module):
             m_initial=m_initial,
             mode="inference",
         )  # h: (bsz, num_heads, max_seqlen, head_size_v)
+        # TODO store c_last, n_last, m_last to memory_state_cache using memory_state_table
+
         h = h.transpose(1, 2)  # (bsz, max_seqlen, num_heads, head_size_v)
         if self.norm_multihead is not None:
             h = self.norm_multihead(h)  # (bsz, max_seqlen, num_heads * head_size_v)
-        else:
             h = h.reshape(
-                h.shape[0], h.shape[1], self.config.hidden_size
-            )  # (bsz, max_seqlen, num_heads * head_size_v)
+                h.shape[0], h.shape[1], self.num_heads, head_size_v
+            )  # (bsz, max_seqlen, num_heads, head_size_v)
 
-        # Reorganize to (total_toks, num_heads * head_size_v)
-        out = batch_to_seqs(h, cu_seqlens)  # (total_toks, num_heads * head_size_v)
-        assert out.shape == (N, num_heads * head_size_v)
-        # TODO store c_last, n_last, m_last to memory_state_cache using memory_state_table
+        # Reorganize to (total_toks, num_heads, head_size_v)
+        out = batch_to_seqs(h, cu_seqlens)  # (total_toks, num_heads, head_size_v)
+        assert out.shape == (N, num_heads, head_size_v)
 
         return out

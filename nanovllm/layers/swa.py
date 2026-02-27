@@ -2,7 +2,9 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+from nanovllm.layers.linear import divide
 from nanovllm.layers.utils import batch_to_seqs, seqs_to_batch
 
 
@@ -22,6 +24,9 @@ class SWAConfig:
 
     attn_scaling: float | None = None
     """Scaling factor for the attention scores."""
+
+    compile_flex_attn: bool = True
+    """Whether to compile the flex attention function using torch.compile."""
 
     @property
     def total_cache_size(self) -> int:
@@ -404,16 +409,38 @@ class SWACache:
             ]
 
 
+def get_sliding_window_with_sink_and_padding_causal_mask(
+    positions: torch.Tensor, window_size: int, num_sink_tokens: int
+):
+    def mask_mod(b, h, q_idx, k_idx):
+        q_pos = positions[b, q_idx]
+        kv_pos = positions[b, k_idx]
+
+        in_sink = kv_pos < num_sink_tokens
+        in_local_window = kv_pos >= q_pos - window_size + 1
+        no_padding = (kv_pos >= 0) & (q_pos >= 0)
+        causal = kv_pos <= q_pos
+        return causal & no_padding & (in_sink | in_local_window)
+
+    return mask_mod
+
+
 class SWA(nn.Module):
     config_class = SWAConfig
 
     def __init__(
         self,
         config: SWAConfig,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ) -> None:
         super().__init__()
         self.config = config
+        self.tp_rank = tp_rank if tp_rank is not None else 0
+        self.tp_size = tp_size if tp_size is not None else 1
         # local heads
+        self.num_heads_q_local = divide(config.num_heads_q, self.tp_size)
+        self.num_heads_kv_local = divide(config.num_heads_kv, self.tp_size)
         self.scaling = (
             config.attn_scaling
             if config.attn_scaling is not None
@@ -424,6 +451,11 @@ class SWA(nn.Module):
             head_size=config.head_size,
             window_size=config.window_size,
             num_sink_tokens=config.num_sink_tokens,
+        )
+        self.flex_attn = (
+            torch.compile(flex_attention)
+            if config.compile_flex_attn
+            else flex_attention
         )
 
     def forward(
@@ -465,18 +497,23 @@ class SWA(nn.Module):
         Returns:
             output: (N, num_heads_q, head_size) tensor of attention output vectors for
         """
+        N, _, _ = query.shape
         assert query.shape[1:] == (
-            self.config.num_heads_q,
+            self.num_heads_q_local,
             self.config.head_size,
-        ), f"Query shape must be (N, num_heads_q, head_size), but got {query.shape}"
+        ), (
+            f"Query shape must be (N, num_heads_q_local, head_size), but got {query.shape}"
+        )
         assert key.shape[1:] == (
-            self.config.num_heads_kv,
+            self.num_heads_kv_local,
             self.config.head_size,
-        ), f"Key shape must be (N, num_heads_kv, head_size), but got {key.shape}"
+        ), f"Key shape must be (N, num_heads_kv_local, head_size), but got {key.shape}"
         assert value.shape[1:] == (
-            self.config.num_heads_kv,
+            self.num_heads_kv_local,
             self.config.head_size,
-        ), f"Value shape must be (N, num_heads_kv, head_size), but got {value.shape}"
+        ), (
+            f"Value shape must be (N, num_heads_kv_local, head_size), but got {value.shape}"
+        )
 
         # TODO: lots of dynamic shapes here, need to check if this is still efficient and doesn't cause unnecessary overhead.
         max_seqlen_k_plus_window = max_seqlen_q + self.config.total_cache_size
@@ -506,35 +543,47 @@ class SWA(nn.Module):
             sliding_window_block_table=sliding_window_block_table,
         )
 
+        num_seqs, seqlen_q, _, _ = q_flex.shape
+        seqlen_kv = k_flex.shape[1]
         # .transpose(1,2): (num_seqs, max_seqlen, num_heads_kv, head_size) -> (num_seqs, num_heads_kv, max_seqlen, head_size)
+        q_flex = q_flex.transpose(1, 2)
         k_flex = k_flex.transpose(1, 2)
         v_flex = v_flex.transpose(1, 2)
-        print(f"positions_flex after loading cache: {positions_flex}")
+        # print(f"positions_flex after loading cache: {positions_flex}")
 
         # 2) Use kv cache to compute the attention output
-        # Compute the attention mask
-        # TODO later do this outside of the SWA module, to avoid recomputation in every layer.
-        def sliding_window_with_sink_and_padding_causal(b, h, q_idx, k_idx):
-            q_pos = positions_flex[q_idx]
-            kv_pos = positions_flex[k_idx]
-
-            in_sink = kv_pos < self.config.num_sink_tokens
-            in_local_window = kv_pos >= q_pos - self.config.window_size + 1
-            no_padding = kv_pos >= 0 & q_pos >= 0
-            causal = kv_pos <= q_pos
-            return causal & no_padding & (in_sink | in_local_window)
-
-        pass
-
-        if is_prefill:
-            # Compute sliding window attention with sinks
-            pass
-        else:  # decode
-            # The query should have only seqlen = 1
+        if not is_prefill:
+            # During decoding the query should have only seqlen = 1
             assert q_flex.shape[1] == 1, (
                 f"During decoding, the query sequence length should be 1, but got {q_flex.shape[1]}"
             )
-            pass
+
+        # Compute the attention mask
+        # TODO later do this outside of the SWA module, to avoid recomputation in every layer.
+        swa_sink_mask = create_block_mask(
+            mask_mod=get_sliding_window_with_sink_and_padding_causal_mask(
+                positions=positions_flex,
+                window_size=self.config.window_size,
+                num_sink_tokens=self.config.num_sink_tokens,
+            ),
+            B=num_seqs,
+            H=self.num_heads_q_local,
+            Q_LEN=seqlen_q,
+            KV_LEN=seqlen_kv,
+            device=query.device,
+        )  # bool [num_seqs, num_heads_q_local, seqlen_q, seqlen_kv]
+        # TODO check if there are recompiles or if the sequence lengths change on the fly
+        # Compute sliding window attention with sinks
+        # We use the same flex_attention function for both prefill and decode,
+        # since the attention mask will take care of masking out the irrelevant tokens in each case.
+        attn_output = self.flex_attn(
+            query=q_flex,
+            key=k_flex,
+            value=v_flex,
+            block_mask=swa_sink_mask,
+            scale=self.scaling,
+            enable_gqa=True,
+        )  # (num_seqs, num_heads_q_local, seqlen_q, head_size)
 
         # 3) Update the SWA KV cache with the new keys and values
         self.cache.update_cache(
@@ -544,4 +593,16 @@ class SWA(nn.Module):
             cu_seqlens_q=cu_seqlens_q,
             sliding_window_block_table=sliding_window_block_table,
         )
-        return query
+
+        # Re-organize the output from (num_seqs, num_heads_q_local, seqlen_q, head_size) back to (N, num_heads_q_local, head_size)
+        attn_output = attn_output.transpose(
+            1, 2
+        )  # (num_seqs, seqlen_q, num_heads_q_local, head_size) -> (num_seqs, num_heads_q_local, seqlen_q, head_size)
+        out = batch_to_seqs(
+            attn_output, cu_seqlens=cu_seqlens_q
+        )  # (N, num_heads_q_local, head_size)
+        assert out.shape == query.shape, (
+            f"Output shape must be the same as query shape {(N, self.num_heads_q_local, self.config.head_size)}, but got {out.shape}"
+        )
+
+        return out

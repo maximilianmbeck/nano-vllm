@@ -3,7 +3,11 @@ import itertools
 import pytest
 import torch
 
-from nanovllm.layers.swa import SWA, SWAConfig
+from nanovllm.layers.swa import (
+    SWA,
+    SWAConfig,
+    get_sliding_window_with_sink_and_padding_causal_mask,
+)
 
 # TODO: write a request mock to test the cache update logic.
 
@@ -15,7 +19,7 @@ def test_swa_cache_update():
     config = SWAConfig(
         num_heads_q=4,
         num_heads_kv=2,
-        head_size=5,
+        head_size=16,
         window_size=8,
         num_sink_tokens=2,
     )
@@ -53,7 +57,6 @@ def test_swa_cache_update():
         list(itertools.chain(*sequence_positions)),
         dtype=torch.int64,
     )
-    print("Positions:", positions)
 
     total_toks = seqlens.sum().item()
 
@@ -67,7 +70,11 @@ def test_swa_cache_update():
     q, k, v = map(to_device_dtype, [q, k, v])
     positions = positions.to(device)
     cu_seqlens_q = cu_seqlens_q.to(device)
-    print("Input shapes - q:", q.shape, "k:", k.shape, "v:", v.shape)
+    print(f"seqlens for forward pass (1): {seqlens}")
+    print(f"Positions for forward pass (1): {positions}")
+    print(
+        "Input shapes for forward pass (1) - q:", q.shape, "k:", k.shape, "v:", v.shape
+    )
     print("------ Starting forward pass (1) -----")
     output = swa(
         query=q,
@@ -128,6 +135,7 @@ def test_swa_cache_update():
     k_2 = torch.randn((total_toks_2, *kv_shape), device=device, dtype=dtype)
     v_2 = torch.randn((total_toks_2, *kv_shape), device=device, dtype=dtype)
 
+    print(f"seqlens for forward pass (2): {seqlens_2}")
     print(f"Positions for forward pass (2): {positions_2}")
     print(
         "Input shapes for forward pass (2) - q:",
@@ -171,3 +179,77 @@ def test_swa_cache_update():
     ).all()
     assert (swa.cache.cache_idx == torch.tensor([8, 6, 2, 0])).all()
     assert (swa.cache.cache_len == torch.tensor([8, 16, 2, 0])).all()
+
+
+def test_swa_sink_flex_attn():
+    from torch.nn.attention.flex_attention import (
+        create_block_mask,
+        create_mask,
+        flex_attention,
+    )
+
+    window_size = 4
+    n_sink_tokens = 2
+
+    dtype = torch.float16
+    device = torch.device("cuda")
+    positions = torch.tensor(
+        [
+            [5, 6, 7, 0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1],
+            [12, 13, 14, 15, 0, 1, 4, 5, 6, 7, 8, 9, 10, 11],
+            [1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1, -1],
+        ],
+        dtype=torch.int64,
+        device=device,
+    )
+    print("Positions:", positions)
+    batch_size, seq_len = positions.shape
+    seq_len_q = seq_len
+    seq_len_kv = seq_len
+    block_mask = create_block_mask(
+        mask_mod=get_sliding_window_with_sink_and_padding_causal_mask(
+            positions, window_size, n_sink_tokens
+        ),
+        B=batch_size,
+        H=1,
+        Q_LEN=seq_len_q,
+        KV_LEN=seq_len_kv,
+        device=device,
+    )
+
+    print("Block mask shape:", block_mask.shape)
+    print("Block mask:", block_mask)
+
+    dense_mask = create_mask(
+        get_sliding_window_with_sink_and_padding_causal_mask(
+            positions, window_size, n_sink_tokens
+        ),
+        B=batch_size,
+        H=1,
+        Q_LEN=seq_len_q,
+        KV_LEN=seq_len_kv,
+        device=device,
+    )  # bool [B, H, Q, K]
+
+    print("dense_mask shape:", dense_mask.shape)
+    true_count = dense_mask.sum().item()
+    total = dense_mask.numel()
+    print(
+        f"true={true_count}, total={total}, density={true_count / total:.4f}, sparsity={1 - true_count / total:.4f}"
+    )
+
+    # inspect each batch
+    for b in range(batch_size):
+        print(f"\nBatch {b} mask (1=True, 0=False):")
+        print(dense_mask[b, 0].to(torch.int32))
+
+    head_size = 16
+    q = torch.randn((batch_size, 1, seq_len_q, head_size), device=device, dtype=dtype)
+    k = torch.randn((batch_size, 1, seq_len_kv, head_size), device=device, dtype=dtype)
+    v = torch.randn((batch_size, 1, seq_len_kv, head_size), device=device, dtype=dtype)
+
+    flex_attention = torch.compile(flex_attention)
+    output = flex_attention(q, k, v, block_mask=block_mask)
+    print("Output shape:", output.shape)
+    assert output.shape == (batch_size, 1, seq_len_q, head_size)
