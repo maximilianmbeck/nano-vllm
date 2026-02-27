@@ -123,6 +123,7 @@ class xLSTMAttentionSWALayer(nn.Module):
         self,
         config_mlstm_cell: mLSTMCellConfig,
         config_swa: SWAConfig,
+        config_rope: RotaryEmbeddingConfig,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ) -> None:
@@ -154,8 +155,8 @@ class xLSTMAttentionSWALayer(nn.Module):
             tp_rank=tp_rank,
             tp_size=tp_size,
         )
-        self.rope = get_rope(config=config_swa.rope_params)
-        self.attn_swa = SWA(config=config_swa, tp_rank=tp_rank, tp_size=tp_size)
+        self.rope = get_rope(config=config_rope)
+        self.attn_swa = SWA(config=config_swa)
 
         self.q_head_proj = HeadwiseParallelLinear(
             in_features=self.head_size,
@@ -222,6 +223,7 @@ class xLSTMAttentionSWALayer(nn.Module):
         # i, f, b (N, num_heads)
 
         # Apply RoPE
+        # TODO check if the apply rope is identical to the one in the huggingface implementation.
         q, k = self.rope(
             positions=positions,
             query=q,
@@ -233,11 +235,13 @@ class xLSTMAttentionSWALayer(nn.Module):
             query=q,
             key=k,
             value=v,
+            positions=positions,
             is_prefill=context.is_prefill,
             cu_seqlens_q=context.cu_seqlens_q,
             cu_seqlens_k=context.cu_seqlens_k,
             max_seqlen_q=context.max_seqlen_q,
             max_seqlen_k=context.max_seqlen_k,
+            sliding_window_block_table=context.memory_state_tables,
         )  # (N, num_heads_q_local, head_size)
 
         # 2) mLSTM Branch:
@@ -264,7 +268,7 @@ class xLSTMAttentionSWALayer(nn.Module):
             positions=positions,
             cu_seqlens=context.cu_seqlens_q,  # keys and values have the same sequence lengths
             max_seqlen=context.max_seqlen_q,
-            memory_state_table=context.block_tables,  # (N_seqs, max_num_blocks_per_seq)
+            memory_state_table=context.memory_state_tables,  # (N_seqs,) mapping from sequence index to cache slot index for the mLSTM state
         )  # (N, num_heads_q_local, head_size)
 
         # 3) Merge branches with blending gate
@@ -320,19 +324,18 @@ class xLSTMDistillBlock(nn.Module):
                 ),
             ),
             config_swa=SWAConfig(
-                hidden_size=config.hidden_size,
                 num_heads_q=config.num_heads_q,
                 num_heads_kv=config.num_heads_kv,
                 head_size=config.head_size,
                 window_size=config.window_size,
                 num_sink_tokens=config.num_sink_tokens,
-                rope_params=RotaryEmbeddingConfig(
-                    head_size=config.head_size,
-                    rope_type=config.rope_type,
-                    rope_theta=config.rope_theta,
-                    max_position_embeddings=config.max_position_embeddings,
-                    extra_args=config.extra_rope_params,
-                ),
+            ),
+            config_rope=RotaryEmbeddingConfig(
+                head_size=config.head_size,
+                rope_type=config.rope_type,
+                rope_theta=config.rope_theta,
+                max_position_embeddings=config.max_position_embeddings,
+                extra_args=config.extra_rope_params,
             ),
             tp_rank=tp_rank,
             tp_size=tp_size,

@@ -39,6 +39,10 @@ class Context:
     # the block_ids index into the N_kv_cache_slots dimension of the kv cache.
     block_tables: torch.Tensor | None = None  # (N_seqs, max_num_blocks_per_seq)
 
+    # Mapping from sequence index to cache slot index for fixed size memory state layers.
+    # Used for e.g. for mLSTM or SWA.
+    memory_state_tables: torch.Tensor | None = None  # (N_seqs,)
+
     # Whether to return all logits for all tokens in the input sequence, or only the last token.
     # Used for correctness testing.
     return_all_logits: bool = False
