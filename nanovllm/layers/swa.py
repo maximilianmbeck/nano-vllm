@@ -574,7 +574,7 @@ class SWA(nn.Module):
         # 2) Use kv cache to compute the attention output
         if not is_prefill:
             # During decoding the query should have only seqlen = 1
-            assert q_flex.shape[1] == 1, (
+            assert q_flex.shape[2] == 1, (
                 f"During decoding, the query sequence length should be 1, but got {q_flex.shape[1]}"
             )
 

@@ -5,6 +5,54 @@ from dataclasses import dataclass
 
 import torch
 
+from nanovllm.layers.utils import seqs_to_batch
+
+
+def reshape_attn_outputs_seqs(
+    reference_batch: SequenceBatch,
+    reference_outputs: torch.Tensor,
+    target_batch_chunks: list[SequenceBatch],
+    target_batch_outputs: list[torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Reshape reference and target outputs into a
+    (num_seqs, max_seq_len, num_heads_q, head_size)
+    format for comparison.
+    """
+    reference_outputs_reshaped = seqs_to_batch(
+        reference_outputs,
+        cu_seqlens=reference_batch.cu_seqlens_q,
+        max_seqlen=reference_batch.max_seqlen_q,
+        pad_value=0.0,
+    )
+    reference_positions_reshaped = seqs_to_batch(
+        reference_batch.positions,
+        cu_seqlens=reference_batch.cu_seqlens_q,
+        max_seqlen=reference_batch.max_seqlen_q,
+        pad_value=-1,
+    )
+    output_chunked_reshaped = torch.zeros_like(reference_outputs_reshaped)
+    output_positions_chunked_reshaped = torch.full_like(
+        reference_positions_reshaped, fill_value=-1
+    )
+    for batch, out in zip(target_batch_chunks, target_batch_outputs):
+        for i in range(len(batch.seqlens_q)):
+            out_seq_start_idx = batch.cu_seqlens_q[i].item()
+            out_seq_end_idx = batch.cu_seqlens_q[i + 1].item()
+
+            output_chunked_reshaped[
+                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
+            ] = out[out_seq_start_idx:out_seq_end_idx]
+            output_positions_chunked_reshaped[
+                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
+            ] = batch.positions[out_seq_start_idx:out_seq_end_idx]
+
+    return {
+        "reference_outputs": reference_outputs_reshaped,
+        "reference_positions": reference_positions_reshaped,
+        "target_outputs": output_chunked_reshaped,
+        "target_positions": output_positions_chunked_reshaped,
+    }
+
 
 @dataclass(frozen=True)
 class SequenceBatch:

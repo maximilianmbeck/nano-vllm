@@ -1,3 +1,5 @@
+import logging
+
 import torch
 
 from nanovllm.layers.swa import (
@@ -5,13 +7,21 @@ from nanovllm.layers.swa import (
     SWAConfig,
     get_sliding_window_with_sink_and_padding_causal_mask,
 )
-from nanovllm.layers.utils import seqs_to_batch
-from tests.utils.sequence_mock import SequenceMock
+from tests.utils.sequence_mock import SequenceMock, reshape_attn_outputs_seqs
 
+LOGGER = logging.getLogger(__name__)
 torch.set_printoptions(linewidth=300, threshold=10000000, sci_mode=False)
 
 
-def test_swa_cache_update():
+def test_swa_cache_update(
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+):
+    """This test verifies that the SWA cache is correctly updated
+    during prefill with sink tokens in the attention window.
+    Tests only for correct position indices without checking the actual attention outputs, which are tested in other tests.
+    """
+    LOGGER.info("Testing SWA cache update with sink tokens in attention window.")
+
     torch.manual_seed(0)
 
     # Test the SWA module with sink tokens in the attention window.
@@ -35,7 +45,7 @@ def test_swa_cache_update():
         dtype=dtype,
         device=device,
     )
-    print(
+    LOGGER.info(
         "Cache allocated with shape:",
         swa.cache._k_cache.shape,
         swa.cache._v_cache.shape,
@@ -60,12 +70,12 @@ def test_swa_cache_update():
     k = torch.randn((total_toks, *kv_shape))
     v = torch.randn((total_toks, *kv_shape))
     q, k, v = map(to_device_dtype, [q, k, v])
-    print(f"seqlens for forward pass (1): {seqlens}")
-    print(f"Positions for forward pass (1): {positions}")
-    print(
+    LOGGER.info(f"seqlens for forward pass (1): {seqlens}")
+    LOGGER.info(f"Positions for forward pass (1): {positions}")
+    LOGGER.info(
         "Input shapes for forward pass (1) - q:", q.shape, "k:", k.shape, "v:", v.shape
     )
-    print("------ Starting forward pass (1) -----")
+    LOGGER.info("------ Starting forward pass (1) -----")
     swa_inputs_1 = batch_1.as_swa_inputs()
     swa_inputs_1.pop("max_seqlen_k")
     output = swa(
@@ -75,13 +85,13 @@ def test_swa_cache_update():
         is_prefill=True,
         **swa_inputs_1,
     )
-    print("------ Forward pass (1) completed ------")
-    print("SWA output shape:", output.shape)
-    # print("Cache keys after forward pass:", swa.cache._k_cache)
-    # print("Cache values after forward pass:", swa.cache._v_cache)
-    print("Cache positions after forward pass:", swa.cache._cache_positions)
-    print("Cache indices after forward pass:", swa.cache.cache_idx)
-    print("Cache len after forward pass:", swa.cache.cache_len)
+    LOGGER.info("------ Forward pass (1) completed ------")
+    LOGGER.info("SWA output shape:", output.shape)
+    # LOGGER.info("Cache keys after forward pass:", swa.cache._k_cache)
+    # LOGGER.info("Cache values after forward pass:", swa.cache._v_cache)
+    LOGGER.info(f"Cache positions after forward pass: {swa.cache._cache_positions}")
+    LOGGER.info(f"Cache indices after forward pass: {swa.cache.cache_idx}")
+    LOGGER.info(f"Cache len after forward pass: {swa.cache.cache_len}")
 
     assert output.shape == (total_toks, config.num_heads_q, config.head_size)
     assert (
@@ -110,9 +120,9 @@ def test_swa_cache_update():
     k_2 = torch.randn((total_toks_2, *kv_shape), device=device, dtype=dtype)
     v_2 = torch.randn((total_toks_2, *kv_shape), device=device, dtype=dtype)
 
-    print(f"seqlens for forward pass (2): {seqlens_2}")
-    print(f"Positions for forward pass (2): {positions_2}")
-    print(
+    LOGGER.info(f"seqlens for forward pass (2): {seqlens_2}")
+    LOGGER.info(f"Positions for forward pass (2): {positions_2}")
+    LOGGER.info(
         "Input shapes for forward pass (2) - q:",
         q_2.shape,
         "k:",
@@ -120,7 +130,7 @@ def test_swa_cache_update():
         "v:",
         v_2.shape,
     )
-    print("------ Starting forward pass (2) -----")
+    LOGGER.info("------ Starting forward pass (2) -----")
     swa_inputs_2 = batch_2.as_swa_inputs()
     swa_inputs_2.pop("max_seqlen_k")
     output_2 = swa(
@@ -130,13 +140,11 @@ def test_swa_cache_update():
         is_prefill=True,
         **swa_inputs_2,
     )
-    print("------ Forward pass (2) completed ------")
-    print("SWA output shape (2):", output_2.shape)
-    # print("Cache keys after forward pass (2):", swa.cache._k_cache)
-    # print("Cache values after forward pass (2):", swa.cache._v_cache)
-    print("Cache positions after forward pass (2):", swa.cache._cache_positions)
-    print("Cache indices after forward pass (2):", swa.cache.cache_idx)
-    print("Cache len after forward pass (2):", swa.cache.cache_len)
+    LOGGER.info("------ Forward pass (2) completed ------")
+    LOGGER.info(f"SWA output shape (2): {output_2.shape}")
+    LOGGER.info(f"Cache positions after forward pass (2): {swa.cache._cache_positions}")
+    LOGGER.info(f"Cache indices after forward pass (2): {swa.cache.cache_idx}")
+    LOGGER.info(f"Cache len after forward pass (2): {swa.cache.cache_len}")
 
     assert output_2.shape == (total_toks_2, config.num_heads_q, config.head_size)
     assert (
@@ -155,7 +163,14 @@ def test_swa_cache_update():
     assert (swa.cache.cache_len == torch.tensor([8, 16, 2, 0])).all()
 
 
-def test_swa_sink_mask_flex_attn():
+def test_swa_sink_mask_flex_attn(test_session_folder):
+    """This test verifies that the sliding window with sink and padding causal mask is correctly created
+    and applied in the flex attention implementation.
+
+    Use for visual inspection of the generated attention masks.
+    """
+    LOGGER.info("Testing SWA sink mask with flex attention.")
+
     from torch.nn.attention.flex_attention import (
         create_block_mask,
         create_mask,
@@ -177,7 +192,7 @@ def test_swa_sink_mask_flex_attn():
         dtype=torch.int64,
         device=device,
     )
-    print("Positions:", positions)
+    LOGGER.info(f"Positions: {positions}")
     batch_size, seq_len = positions.shape
     seq_len_q = seq_len
     seq_len_kv = seq_len
@@ -192,8 +207,8 @@ def test_swa_sink_mask_flex_attn():
         device=device,
     )
 
-    print("Block mask shape:", block_mask.shape)
-    print("Block mask:", block_mask)
+    LOGGER.info(f"Block mask shape: {block_mask.shape}")
+    LOGGER.info(f"Block mask: {block_mask}")
 
     dense_mask = create_mask(
         get_sliding_window_with_sink_and_padding_causal_mask(
@@ -206,17 +221,17 @@ def test_swa_sink_mask_flex_attn():
         device=device,
     )  # bool [B, H, Q, K]
 
-    print("dense_mask shape:", dense_mask.shape)
+    LOGGER.info(f"dense_mask shape: {dense_mask.shape}")
     true_count = dense_mask.sum().item()
     total = dense_mask.numel()
-    print(
+    LOGGER.info(
         f"true={true_count}, total={total}, density={true_count / total:.4f}, sparsity={1 - true_count / total:.4f}"
     )
 
     # inspect each batch
     for b in range(batch_size):
-        print(f"\nBatch {b} mask (1=True, 0=False):")
-        print(dense_mask[b, 0].to(torch.int32))
+        LOGGER.info(f"\nBatch {b} mask (1=True, 0=False):")
+        LOGGER.info(dense_mask[b, 0].to(torch.int32))
 
     head_size = 16
     q = torch.randn((batch_size, 1, seq_len_q, head_size), device=device, dtype=dtype)
@@ -225,11 +240,12 @@ def test_swa_sink_mask_flex_attn():
 
     flex_attention = torch.compile(flex_attention)
     output = flex_attention(q, k, v, block_mask=block_mask)
-    print("Output shape:", output.shape)
+    LOGGER.info(f"Output shape: {output.shape}")
     assert output.shape == (batch_size, 1, seq_len_q, head_size)
 
 
-def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
+def test_swa_sink_single_prefill_match_to_multi_prefill_with_prefix(
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
     num_heads_q=4,
     num_heads_kv=2,
     head_size=16,
@@ -237,7 +253,16 @@ def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
     num_sink_tokens=2,
     device="cuda",
 ):
+    """This test verifies that doing a single prefill forward pass with the entire sequence matches the output of doing two chunked prefill
+    forward passes with a prefix, when the cache is properly updated and used.
+    The test checks that the outputs from both methods are close to each other, confirming that the SWA mechanism correctly
+    handles cache updates and attention masking with sink tokens.
+    """
     torch.manual_seed(0)
+    LOGGER.info(
+        f"Testing SWA single prefill vs multi prefill with prefix. Device: {device}, num_heads_q: {num_heads_q}, "
+        f"num_heads_kv: {num_heads_kv}, head_size: {head_size}, window_size: {window_size}, num_sink_tokens: {num_sink_tokens}"
+    )
 
     device = torch.device(device)
     dtype = torch.float16
@@ -288,7 +313,7 @@ def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
         device=device,
     )
 
-    # 1) First chunk with prefix
+    # 1) First chunk without prefix
     batch_chunk_1 = seq_mock.next_chunk([3, 4, 1])
     q_chunk_1, k_chunk_1, v_chunk_1 = batch_chunk_1.select_qkv_inputs(q, k, v)
 
@@ -299,8 +324,8 @@ def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
         is_prefill=True,
         **batch_chunk_1.as_swa_inputs(),
     )
-    print("Output chunk 1 shape:", output_chunk_1.shape)
-    # 2) Second chunk with the rest of the tokens
+    LOGGER.info(f"Output chunk 1 shape: {output_chunk_1.shape}")
+    # 2) Second chunk prefilling the rest of the sequence with the prefix from the first chunk
     batch_chunk_2 = seq_mock.next_chunk([5, 12, 1])
     q_chunk_2, k_chunk_2, v_chunk_2 = batch_chunk_2.select_qkv_inputs(q, k, v)
 
@@ -311,12 +336,12 @@ def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
         is_prefill=True,
         **batch_chunk_2.as_swa_inputs(),
     )
-    print("Output chunk 2 shape:", output_chunk_2.shape)
+    LOGGER.info(f"Output chunk 2 shape: {output_chunk_2.shape}")
 
-    print(
+    LOGGER.info(
         f"Cache positions after full batch forward: {swa_baseline.cache._cache_positions}"
     )
-    print(
+    LOGGER.info(
         f"Cache positions after chunked forward: {swa_chunked.cache._cache_positions}"
     )
 
@@ -326,70 +351,44 @@ def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
         [batch_chunk_1.positions, batch_chunk_2.positions], dim=0
     )
     # Note: The outputs won't have the same positions as full batch
-    print(f"Baseline positions: {batch_baseline.positions}")
-    print(f"Output chunked positions: {output_chunked_positions}")
+    LOGGER.info(f"Baseline positions: {batch_baseline.positions}")
+    LOGGER.info(f"Output chunked positions: {output_chunked_positions}")
 
-    print("Output baseline shape:", output_baseline.shape)
-    print("Output chunked shape:", output_chunked.shape)
+    LOGGER.info(f"Output baseline shape: {output_baseline.shape}")
+    LOGGER.info(f"Output chunked shape: {output_chunked.shape}")
     assert output_baseline.shape == output_chunked.shape
 
-    # We organize both outputs into a (num_seqs, max_seq_len, num_heads_q, head_size) format for comparison.
-    output_baseline_reshaped = seqs_to_batch(
-        output_baseline,
-        cu_seqlens=batch_baseline.cu_seqlens_q,
-        max_seqlen=batch_baseline.max_seqlen_q,
-        pad_value=0.0,
+    reshaped_outputs_positions = reshape_attn_outputs_seqs(
+        reference_batch=batch_baseline,
+        reference_outputs=output_baseline,
+        target_batch_chunks=[batch_chunk_1, batch_chunk_2],
+        target_batch_outputs=[output_chunk_1, output_chunk_2],
     )
-    output_positions_baseline_reshaped = seqs_to_batch(
-        batch_baseline.positions,
-        cu_seqlens=batch_baseline.cu_seqlens_q,
-        max_seqlen=batch_baseline.max_seqlen_q,
-        pad_value=-1,
-    )
-    output_chunked_reshaped = torch.zeros_like(output_baseline_reshaped)
-    output_positions_chunked_reshaped = torch.full_like(
-        output_positions_baseline_reshaped, fill_value=-1
-    )
-    for batch, out in zip(
-        [batch_chunk_1, batch_chunk_2], [output_chunk_1, output_chunk_2]
-    ):
-        for i in range(len(batch.seqlens_q)):
-            out_seq_start_idx = batch.cu_seqlens_q[i].item()
-            out_seq_end_idx = batch.cu_seqlens_q[i + 1].item()
+    output_baseline_reshaped = reshaped_outputs_positions["reference_outputs"]
+    output_chunked_reshaped = reshaped_outputs_positions["target_outputs"]
+    output_positions_baseline_reshaped = reshaped_outputs_positions[
+        "reference_positions"
+    ]
+    output_positions_chunked_reshaped = reshaped_outputs_positions["target_positions"]
 
-            output_chunked_reshaped[
-                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
-            ] = out[out_seq_start_idx:out_seq_end_idx]
-            output_positions_chunked_reshaped[
-                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
-            ] = batch.positions[out_seq_start_idx:out_seq_end_idx]
-
-    torch.set_printoptions(linewidth=300, threshold=10000000)
-    print("Output baseline reshaped:", output_baseline_reshaped[1, :8])
-    print("Output chunked reshaped:", output_chunked_reshaped[1, :8])
-    print("Output positions baseline reshaped:", output_positions_baseline_reshaped)
-    print("Output positions chunked reshaped:", output_positions_chunked_reshaped)
-
-    print(
-        "chunk1 cu:",
-        batch_chunk_1.cu_seqlens_q.tolist(),
-        "pos:",
-        batch_chunk_1.positions.tolist(),
-        "global pos:",
-        batch_chunk_1.global_positions.tolist(),
+    LOGGER.info(f"Output baseline reshaped: {output_baseline_reshaped[1, :8]}")
+    LOGGER.info(f"Output chunked reshaped: {output_chunked_reshaped[1, :8]}")
+    LOGGER.info(
+        f"Output positions baseline reshaped: {output_positions_baseline_reshaped}"
     )
-    print(
-        "chunk2 cu:",
-        batch_chunk_2.cu_seqlens_q.tolist(),
-        "pos:",
-        batch_chunk_2.positions.tolist(),
-        "global pos:",
-        batch_chunk_2.global_positions.tolist(),
+    LOGGER.info(
+        f"Output positions chunked reshaped: {output_positions_chunked_reshaped}"
     )
 
-    print(
-        f"q_chunk_1 last token == q[{24}] ? (Expected: True)",
-        torch.allclose(q_chunk_1[-1], q[24]),
+    LOGGER.info(
+        f"chunk1 cu: {batch_chunk_1.cu_seqlens_q.tolist()}, pos: {batch_chunk_1.positions.tolist()}, global pos: {batch_chunk_1.global_positions.tolist()}",
+    )
+    LOGGER.info(
+        f"chunk2 cu: {batch_chunk_2.cu_seqlens_q.tolist()}, pos: {batch_chunk_2.positions.tolist()}, global pos: {batch_chunk_2.global_positions.tolist()}",
+    )
+
+    LOGGER.info(
+        f"q_chunk_1 last token == q[{24}] ? (Expected: True) Actual: {torch.allclose(q_chunk_1[-1], q[24])}",
     )
 
     torch.testing.assert_close(
@@ -400,4 +399,140 @@ def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
     )
     torch.testing.assert_close(
         output_baseline_reshaped[2], output_chunked_reshaped[2], atol=1e-3, rtol=1e-3
+    )
+
+
+def test_swa_sink_single_prefill_match_to_prefill_and_decode(
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+    num_heads_q=4,
+    num_heads_kv=2,
+    head_size=16,
+    window_size=8,
+    num_sink_tokens=2,
+    device="cuda",
+):
+    """
+    This test verifies that doing a single prefill forward pass with the entire sequence
+    matches the output of doing a prefill forward pass followed by several decode steps.
+    """
+    torch.manual_seed(0)
+
+    LOGGER.info(
+        f"Testing SWA single prefill vs prefill + decode. Device: {device}, num_heads_q: {num_heads_q}, "
+        f"num_heads_kv: {num_heads_kv}, head_size: {head_size}, window_size: {window_size}, num_sink_tokens: {num_sink_tokens}"
+    )
+
+    device = torch.device(device)
+    dtype = torch.float16
+
+    # Create the SWA module and allocate cache
+    config = SWAConfig(
+        num_heads_q=num_heads_q,
+        num_heads_kv=num_heads_kv,
+        head_size=head_size,
+        window_size=window_size,
+        num_sink_tokens=num_sink_tokens,
+    )
+
+    # Create the sequence mock
+    seqlens = [8, 16, 6]
+    num_decoding_steps = 5
+    assert min(seqlens) > num_decoding_steps, (
+        "Each sequence must have more tokens than the number of decoding steps for this test."
+    )
+
+    seq_mock = SequenceMock(seqlens, device=device)
+
+    # Baseline prefill with no prefix
+    batch_baseline = seq_mock.full_batch()
+    q, k, v = batch_baseline.create_qkv_inputs(
+        q_shape=(num_heads_q, head_size),
+        kv_shape=(num_heads_kv, head_size),
+        device=device,
+        dtype=dtype,
+    )
+
+    swa_baseline = SWA(config)
+    swa_baseline.cache.allocate_cache(
+        num_cache_blocks=seq_mock.num_sequences,
+        dtype=dtype,
+        device=device,
+    )
+    LOGGER.info(
+        f"Running baseline prefill with full sequences. seqlens: {seqlens}, positions: {batch_baseline.positions}"
+    )
+
+    output_baseline = swa_baseline(
+        query=q,
+        key=k,
+        value=v,
+        is_prefill=True,
+        **batch_baseline.as_swa_inputs(),
+    )
+
+    # Prefill with prefix
+    # Do two chunked forwards and compare the outputs to the baseline
+    swa_chunked = SWA(config)
+    swa_chunked.cache.allocate_cache(
+        num_cache_blocks=seq_mock.num_sequences,
+        dtype=dtype,
+        device=device,
+    )
+
+    # 1) First prefill
+    pref_seqlens = [sl - num_decoding_steps for sl in seqlens]
+    LOGGER.info(f"Prefill sequence lengths for chunk 1: {pref_seqlens}")
+    batch_chunk_1 = seq_mock.next_chunk(pref_seqlens)
+    q_chunk_1, k_chunk_1, v_chunk_1 = batch_chunk_1.select_qkv_inputs(q, k, v)
+
+    output_chunk_1 = swa_chunked(
+        query=q_chunk_1,
+        key=k_chunk_1,
+        value=v_chunk_1,
+        is_prefill=True,
+        **batch_chunk_1.as_swa_inputs(),
+    )
+    LOGGER.info(f"Output chunk 1 shape: {output_chunk_1.shape}")
+
+    # 2) Then decode step by step for the remaining tokens
+    outputs_decode = []
+    batches_decode = []
+    for step in range(num_decoding_steps):
+        batch_decode = seq_mock.next_chunk([1, 1, 1])
+        LOGGER.info(
+            f"Decode step {step + 1}, batch positions: {batch_decode.positions}, global positions: {batch_decode.global_positions}"
+        )
+        q_decode, k_decode, v_decode = batch_decode.select_qkv_inputs(q, k, v)
+
+        output_decode = swa_chunked(
+            query=q_decode,
+            key=k_decode,
+            value=v_decode,
+            is_prefill=False,
+            **batch_decode.as_swa_inputs(),
+        )
+        outputs_decode.append(output_decode)
+        batches_decode.append(batch_decode)
+        LOGGER.info(f"Output decode step {step + 1} shape: {output_decode.shape}")
+
+    # Concatenate the outputs from the prefill and decode steps
+    reshaped_outputs_positions = reshape_attn_outputs_seqs(
+        reference_batch=batch_baseline,
+        reference_outputs=output_baseline,
+        target_batch_chunks=[batch_chunk_1] + batches_decode,
+        target_batch_outputs=[output_chunk_1] + outputs_decode,
+    )
+
+    LOGGER.info(
+        f"Positions baseline reshaped: {reshaped_outputs_positions['reference_positions']}"
+    )
+    LOGGER.info(
+        f"Positions chunked reshaped: {reshaped_outputs_positions['target_positions']}"
+    )
+
+    torch.testing.assert_close(
+        reshaped_outputs_positions["reference_outputs"],
+        reshaped_outputs_positions["target_outputs"],
+        atol=1e-3,
+        rtol=1e-3,
     )
