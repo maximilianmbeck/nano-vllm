@@ -1,6 +1,3 @@
-import itertools
-
-import pytest
 import torch
 
 from nanovllm.layers.swa import (
@@ -8,8 +5,11 @@ from nanovllm.layers.swa import (
     SWAConfig,
     get_sliding_window_with_sink_and_padding_causal_mask,
 )
+from nanovllm.layers.utils import seqs_to_batch
+from tests.utils.sequence_mock import SequenceMock
 
 # TODO: write a request mock to test the cache update logic.
+torch.set_printoptions(linewidth=300, threshold=10000000)
 
 
 def test_swa_cache_update():
@@ -45,20 +45,13 @@ def test_swa_cache_update():
     q_shape = (config.num_heads_q, config.head_size)
     kv_shape = (config.num_heads_kv, config.head_size)
 
+    sequence_mock = SequenceMock([8, 16, 2], device=device)
     # 1st forward pass: prefill with 3 sequences of lengths 5, 12, and 1 respectively. Total tokens = 18.
-    seqlens = torch.tensor([5, 12, 1])  # sequence lengths for a batch of 2 sequences
-    cu_seqlens_q = torch.cat([torch.tensor([0]), seqlens.cumsum(dim=0)])
-    max_seqlen_q = seqlens.max().item()
-    sequence_positions = []
-    for slen in seqlens:
-        sequence_positions.append(list(range(slen)))
-
-    positions = torch.tensor(
-        list(itertools.chain(*sequence_positions)),
-        dtype=torch.int64,
-    )
-
-    total_toks = seqlens.sum().item()
+    batch_1 = sequence_mock.next_chunk([5, 12, 1])
+    seqlens = torch.tensor(batch_1.seqlens_q)
+    cu_seqlens_q = batch_1.cu_seqlens_q
+    positions = batch_1.positions
+    total_toks = int(cu_seqlens_q[-1].item())
 
     # Run the SWA forward pass in prefill mode
     def to_device_dtype(x):
@@ -68,23 +61,20 @@ def test_swa_cache_update():
     k = torch.randn((total_toks, *kv_shape))
     v = torch.randn((total_toks, *kv_shape))
     q, k, v = map(to_device_dtype, [q, k, v])
-    positions = positions.to(device)
-    cu_seqlens_q = cu_seqlens_q.to(device)
     print(f"seqlens for forward pass (1): {seqlens}")
     print(f"Positions for forward pass (1): {positions}")
     print(
         "Input shapes for forward pass (1) - q:", q.shape, "k:", k.shape, "v:", v.shape
     )
     print("------ Starting forward pass (1) -----")
+    swa_inputs_1 = batch_1.as_swa_inputs()
+    swa_inputs_1.pop("max_seqlen_k")
     output = swa(
         query=q,
         key=k,
         value=v,
-        positions=positions,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_q,  # Same since it is the initial prefill
         is_prefill=True,
-        max_seqlen_q=max_seqlen_q,
+        **swa_inputs_1,
     )
     print("------ Forward pass (1) completed ------")
     print("SWA output shape:", output.shape)
@@ -111,25 +101,11 @@ def test_swa_cache_update():
     assert (swa.cache.cache_len == torch.tensor([5, 12, 1, 0])).all()
 
     # 2nd forward pass: prefill with prefix
-    seqlens_2 = torch.tensor(
-        [3, 4, 1]
-    )  # sequence lengths for the next batch of 3 sequences
-    positions_2 = []
-    cu_seqlens_q_2 = [0]
-    cu_seqlens_k_2 = [0]
-    for slen, seq in zip(seqlens_2, sequence_positions):
-        num_chached_tokens = len(seq)
-        positions_2.append(list(range(num_chached_tokens, num_chached_tokens + slen)))
-        cu_seqlens_q_2.append(cu_seqlens_q_2[-1] + slen)
-        cu_seqlens_k_2.append(cu_seqlens_k_2[-1] + num_chached_tokens + slen)
-
-    positions_2 = torch.tensor(
-        list(itertools.chain(*positions_2)), dtype=torch.int64, device=device
-    )
-    cu_seqlens_q_2 = torch.tensor(cu_seqlens_q_2, dtype=torch.int64, device=device)
-    cu_seqlens_k_2 = torch.tensor(cu_seqlens_k_2, dtype=torch.int64, device=device)
-
-    total_toks_2 = seqlens_2.sum().item()
+    seqlens_2 = [3, 4, 1]  # new sequence lengths for the next batch of 3 sequences
+    batch_2 = sequence_mock.next_chunk(seqlens_2)
+    positions_2 = batch_2.positions
+    cu_seqlens_q_2 = batch_2.cu_seqlens_q
+    total_toks_2 = int(cu_seqlens_q_2[-1].item())
 
     q_2 = torch.randn((total_toks_2, *q_shape), device=device, dtype=dtype)
     k_2 = torch.randn((total_toks_2, *kv_shape), device=device, dtype=dtype)
@@ -146,15 +122,14 @@ def test_swa_cache_update():
         v_2.shape,
     )
     print("------ Starting forward pass (2) -----")
+    swa_inputs_2 = batch_2.as_swa_inputs()
+    swa_inputs_2.pop("max_seqlen_k")
     output_2 = swa(
         query=q_2,
         key=k_2,
         value=v_2,
-        positions=positions_2,
-        cu_seqlens_q=cu_seqlens_q_2,
-        cu_seqlens_k=cu_seqlens_k_2,
         is_prefill=True,
-        max_seqlen_q=seqlens_2.max().item(),
+        **swa_inputs_2,
     )
     print("------ Forward pass (2) completed ------")
     print("SWA output shape (2):", output_2.shape)
@@ -181,7 +156,7 @@ def test_swa_cache_update():
     assert (swa.cache.cache_len == torch.tensor([8, 16, 2, 0])).all()
 
 
-def test_swa_sink_flex_attn():
+def test_swa_sink_mask_flex_attn():
     from torch.nn.attention.flex_attention import (
         create_block_mask,
         create_mask,
@@ -253,3 +228,309 @@ def test_swa_sink_flex_attn():
     output = flex_attention(q, k, v, block_mask=block_mask)
     print("Output shape:", output.shape)
     assert output.shape == (batch_size, 1, seq_len_q, head_size)
+
+
+def test_swa_sink_single_prefill_match_to_prefill_with_prefix(
+    num_heads_q=4,
+    num_heads_kv=2,
+    head_size=16,
+    window_size=8,
+    num_sink_tokens=2,
+    device="cuda",
+):
+    torch.manual_seed(0)
+
+    device = torch.device(device)
+    dtype = torch.float16
+
+    # Create the SWA module and allocate cache
+    config = SWAConfig(
+        num_heads_q=num_heads_q,
+        num_heads_kv=num_heads_kv,
+        head_size=head_size,
+        window_size=window_size,
+        num_sink_tokens=num_sink_tokens,
+    )
+
+    # Create the sequence mock
+    seq_mock = SequenceMock([8, 16, 2], device=device)
+
+    # Baseline prefill with no prefix
+    batch_baseline = seq_mock.full_batch()
+    q, k, v = batch_baseline.create_qkv_inputs(
+        q_shape=(num_heads_q, head_size),
+        kv_shape=(num_heads_kv, head_size),
+        device=device,
+        dtype=dtype,
+    )
+
+    swa_baseline = SWA(config)
+    swa_baseline.cache.allocate_cache(
+        num_cache_blocks=seq_mock.num_sequences,
+        dtype=dtype,
+        device=device,
+    )
+
+    output_baseline = swa_baseline(
+        query=q,
+        key=k,
+        value=v,
+        is_prefill=True,
+        **batch_baseline.as_swa_inputs(),
+    )
+
+    # Prefill with prefix
+    # Do two chunked forwards and compare the outputs to the baseline
+    swa_chunked = SWA(config)
+    swa_chunked.cache.allocate_cache(
+        num_cache_blocks=seq_mock.num_sequences,
+        dtype=dtype,
+        device=device,
+    )
+
+    # 1) First chunk with prefix
+    batch_chunk_1 = seq_mock.next_chunk([3, 4, 1])
+    q_chunk_1, k_chunk_1, v_chunk_1 = batch_chunk_1.select_qkv_inputs(q, k, v)
+
+    output_chunk_1 = swa_chunked(
+        query=q_chunk_1,
+        key=k_chunk_1,
+        value=v_chunk_1,
+        is_prefill=True,
+        **batch_chunk_1.as_swa_inputs(),
+    )
+    print("Output chunk 1 shape:", output_chunk_1.shape)
+    # 2) Second chunk with the rest of the tokens
+    batch_chunk_2 = seq_mock.next_chunk([5, 12, 1])
+    q_chunk_2, k_chunk_2, v_chunk_2 = batch_chunk_2.select_qkv_inputs(q, k, v)
+
+    output_chunk_2 = swa_chunked(
+        query=q_chunk_2,
+        key=k_chunk_2,
+        value=v_chunk_2,
+        is_prefill=True,
+        **batch_chunk_2.as_swa_inputs(),
+    )
+    print("Output chunk 2 shape:", output_chunk_2.shape)
+
+    print(
+        f"Cache positions after full batch forward: {swa_baseline.cache._cache_positions}"
+    )
+    print(
+        f"Cache positions after chunked forward: {swa_chunked.cache._cache_positions}"
+    )
+
+    # Compare the outputs
+    output_chunked = torch.cat([output_chunk_1, output_chunk_2], dim=0)
+    output_chunked_positions = torch.cat(
+        [batch_chunk_1.positions, batch_chunk_2.positions], dim=0
+    )
+    # Note: The outputs won't have the same positions as full batch
+    print(f"Baseline positions: {batch_baseline.positions}")
+    print(f"Output chunked positions: {output_chunked_positions}")
+
+    print("Output baseline shape:", output_baseline.shape)
+    print("Output chunked shape:", output_chunked.shape)
+    assert output_baseline.shape == output_chunked.shape
+
+    # We organize both outputs into a (num_seqs, max_seq_len, num_heads_q, head_size) format for comparison.
+    output_baseline_reshaped = seqs_to_batch(
+        output_baseline,
+        cu_seqlens=batch_baseline.cu_seqlens_q,
+        max_seqlen=batch_baseline.max_seqlen_q,
+        pad_value=0.0,
+    )
+    output_positions_baseline_reshaped = seqs_to_batch(
+        batch_baseline.positions,
+        cu_seqlens=batch_baseline.cu_seqlens_q,
+        max_seqlen=batch_baseline.max_seqlen_q,
+        pad_value=-1,
+    )
+    output_chunked_reshaped = torch.zeros_like(output_baseline_reshaped)
+    output_positions_chunked_reshaped = torch.full_like(
+        output_positions_baseline_reshaped, fill_value=-1
+    )
+    for batch, out in zip(
+        [batch_chunk_1, batch_chunk_2], [output_chunk_1, output_chunk_2]
+    ):
+        for i in range(len(batch.seqlens_q)):
+            out_seq_start_idx = batch.cu_seqlens_q[i].item()
+            out_seq_end_idx = batch.cu_seqlens_q[i + 1].item()
+
+            output_chunked_reshaped[
+                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
+            ] = out[out_seq_start_idx:out_seq_end_idx]
+            output_positions_chunked_reshaped[
+                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
+            ] = batch.positions[out_seq_start_idx:out_seq_end_idx]
+
+    torch.set_printoptions(linewidth=300, threshold=10000000)
+    print("Output baseline reshaped:", output_baseline_reshaped[1, :8])
+    print("Output chunked reshaped:", output_chunked_reshaped[1, :8])
+    print("Output positions baseline reshaped:", output_positions_baseline_reshaped)
+    print("Output positions chunked reshaped:", output_positions_chunked_reshaped)
+
+    torch.testing.assert_close(
+        output_baseline_reshaped[0], output_chunked_reshaped[0], atol=1e-3, rtol=1e-3
+    )
+    torch.testing.assert_close(
+        output_baseline_reshaped[1], output_chunked_reshaped[1], atol=1e-3, rtol=1e-3
+    )
+    torch.testing.assert_close(
+        output_baseline_reshaped[2], output_chunked_reshaped[2], atol=1e-3, rtol=1e-3
+    )
+
+
+def test_swa_sink_single_prefill_match_to_prefill_with_prefix_debug(
+    num_heads_q=4,
+    num_heads_kv=2,
+    head_size=16,
+    window_size=8,
+    num_sink_tokens=2,
+    device="cuda",
+):
+    torch.manual_seed(0)
+
+    device = torch.device(device)
+    dtype = torch.float16
+
+    # Create the SWA module and allocate cache
+    config = SWAConfig(
+        num_heads_q=num_heads_q,
+        num_heads_kv=num_heads_kv,
+        head_size=head_size,
+        window_size=window_size,
+        num_sink_tokens=num_sink_tokens,
+    )
+
+    # Create the sequence mock
+    # [8, 16, 2]
+    seq_mock = SequenceMock([16], device=device)
+
+    # Baseline prefill with no prefix
+    batch_baseline = seq_mock.full_batch()
+    q, k, v = batch_baseline.create_qkv_inputs(
+        q_shape=(num_heads_q, head_size),
+        kv_shape=(num_heads_kv, head_size),
+        device=device,
+        dtype=dtype,
+    )
+
+    swa_baseline = SWA(config)
+    swa_baseline.cache.allocate_cache(
+        num_cache_blocks=seq_mock.num_sequences,
+        dtype=dtype,
+        device=device,
+    )
+
+    output_baseline = swa_baseline(
+        query=q,
+        key=k,
+        value=v,
+        is_prefill=True,
+        **batch_baseline.as_swa_inputs(),
+    )
+
+    # Prefill with prefix
+    # Do two chunked forwards and compare the outputs to the baseline
+    swa_chunked = SWA(config)
+    swa_chunked.cache.allocate_cache(
+        num_cache_blocks=seq_mock.num_sequences,
+        dtype=dtype,
+        device=device,
+    )
+
+    # 1) First chunk with prefix
+    # [3, 4, 1]
+    batch_chunk_1 = seq_mock.next_chunk([4])
+    q_chunk_1, k_chunk_1, v_chunk_1 = batch_chunk_1.select_qkv_inputs(q, k, v)
+
+    output_chunk_1 = swa_chunked(
+        query=q_chunk_1,
+        key=k_chunk_1,
+        value=v_chunk_1,
+        is_prefill=True,
+        **batch_chunk_1.as_swa_inputs(),
+    )
+    print("Output chunk 1 shape:", output_chunk_1.shape)
+    # 2) Second chunk with the rest of the tokens
+    # [5, 12, 1]
+    batch_chunk_2 = seq_mock.next_chunk([12])
+    q_chunk_2, k_chunk_2, v_chunk_2 = batch_chunk_2.select_qkv_inputs(q, k, v)
+
+    output_chunk_2 = swa_chunked(
+        query=q_chunk_2,
+        key=k_chunk_2,
+        value=v_chunk_2,
+        is_prefill=True,
+        **batch_chunk_2.as_swa_inputs(),
+    )
+    print("Output chunk 2 shape:", output_chunk_2.shape)
+
+    # Compare the outputs
+    output_chunked = torch.cat([output_chunk_1, output_chunk_2], dim=0)
+    output_chunked_positions = torch.cat(
+        [batch_chunk_1.positions, batch_chunk_2.positions], dim=0
+    )
+    # Note: The outputs won't have the same positions as full batch
+    print(f"Baseline positions: {batch_baseline.positions}")
+    print(f"Output chunked positions: {output_chunked_positions}")
+
+    print("Output baseline shape:", output_baseline.shape)
+    print("Output chunked shape:", output_chunked.shape)
+    assert output_baseline.shape == output_chunked.shape
+
+    # We organize both outputs into a (num_seqs, max_seq_len, num_heads_q, head_size) format for comparison.
+    output_baseline_reshaped = seqs_to_batch(
+        output_baseline,
+        cu_seqlens=batch_baseline.cu_seqlens_q,
+        max_seqlen=batch_baseline.max_seqlen_q,
+        pad_value=0.0,
+    )
+    output_positions_baseline_reshaped = seqs_to_batch(
+        batch_baseline.positions,
+        cu_seqlens=batch_baseline.cu_seqlens_q,
+        max_seqlen=batch_baseline.max_seqlen_q,
+        pad_value=-1,
+    )
+    output_chunked_reshaped = torch.zeros_like(output_baseline_reshaped)
+    output_positions_chunked_reshaped = torch.full_like(
+        output_positions_baseline_reshaped, fill_value=-1
+    )
+    for batch, out in zip(
+        [batch_chunk_1, batch_chunk_2], [output_chunk_1, output_chunk_2]
+    ):
+        for i in range(len(batch.seqlens_q)):
+            out_seq_start_idx = batch.cu_seqlens_q[i].item()
+            out_seq_end_idx = batch.cu_seqlens_q[i + 1].item()
+
+            output_chunked_reshaped[
+                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
+            ] = out[out_seq_start_idx:out_seq_end_idx]
+            output_positions_chunked_reshaped[
+                i, batch.positions[out_seq_start_idx:out_seq_end_idx]
+            ] = batch.positions[out_seq_start_idx:out_seq_end_idx]
+
+    print("Output baseline reshaped:", output_baseline_reshaped[:, :2])
+    print("Output chunked reshaped:", output_chunked_reshaped[:, :2])
+    print("Output positions baseline reshaped:", output_positions_baseline_reshaped)
+    print("Output positions chunked reshaped:", output_positions_chunked_reshaped)
+    print(
+        f"Cache positions after full batch forward: {swa_baseline.cache._cache_positions}"
+    )
+    print(
+        f"Cache positions after chunked forward: {swa_chunked.cache._cache_positions}"
+    )
+
+    # torch.testing.assert_close(
+    #     output_baseline_reshaped[0], output_chunked_reshaped[0], atol=1e-3, rtol=1e-3
+    # )
+    # torch.testing.assert_close(
+    #     output_baseline_reshaped[1], output_chunked_reshaped[1], atol=1e-3, rtol=1e-3
+    # )
+    # torch.testing.assert_close(
+    #     output_baseline_reshaped[2], output_chunked_reshaped[2], atol=1e-3, rtol=1e-3
+    # )
+    torch.testing.assert_close(
+        output_baseline_reshaped, output_chunked_reshaped, atol=1e-3, rtol=1e-3
+    )

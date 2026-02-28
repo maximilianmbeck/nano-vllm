@@ -2,7 +2,11 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from torch.nn.attention.flex_attention import (
+    create_block_mask,
+    create_mask,
+    flex_attention,
+)
 
 from nanovllm.layers.linear import divide
 from nanovllm.layers.utils import batch_to_seqs, seqs_to_batch
@@ -161,31 +165,34 @@ class SWACache:
         self.num_cache_blocks = num_cache_blocks
         self.dtype = dtype
         self.device = device
-        k_cache = torch.empty(
+        k_cache = torch.full(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
                 self.num_heads_kv,
                 self.head_size,
             ),
+            fill_value=float("nan"),
             dtype=self.dtype,
             device=self.device,
         )
-        v_cache = torch.empty(
+        v_cache = torch.full(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
                 self.num_heads_kv,
                 self.head_size,
             ),
+            fill_value=float("nan"),
             dtype=self.dtype,
             device=self.device,
         )
-        cache_positions = torch.empty(
+        cache_positions = torch.full(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
             ),
+            fill_value=-1,
             dtype=torch.int64,
             device=self.device,
         )
@@ -412,9 +419,9 @@ class SWACache:
 def get_sliding_window_with_sink_and_padding_causal_mask(
     positions: torch.Tensor, window_size: int, num_sink_tokens: int
 ):
-    def mask_mod(b, h, q_idx, k_idx):
-        q_pos = positions[b, q_idx]
-        kv_pos = positions[b, k_idx]
+    def mask_mod(b_idx, h_idx, q_idx, k_idx):
+        q_pos = positions[b_idx, q_idx]
+        kv_pos = positions[b_idx, k_idx]
 
         in_sink = kv_pos < num_sink_tokens
         in_local_window = kv_pos >= q_pos - window_size + 1
@@ -423,6 +430,20 @@ def get_sliding_window_with_sink_and_padding_causal_mask(
         return causal & no_padding & (in_sink | in_local_window)
 
     return mask_mod
+
+
+def print_dense_mask(dense_mask: torch.Tensor, batch_size: int) -> None:
+    print("dense_mask shape:", dense_mask.shape)
+    true_count = dense_mask.sum().item()
+    total = dense_mask.numel()
+    print(
+        f"true={true_count}, total={total}, density={true_count / total:.4f}, sparsity={1 - true_count / total:.4f}"
+    )
+
+    # inspect each batch
+    for b in range(batch_size):
+        print(f"\nBatch {b} mask (1=True, 0=False):")
+        print(dense_mask[b, 0].to(torch.int32))
 
 
 class SWA(nn.Module):
@@ -549,7 +570,6 @@ class SWA(nn.Module):
         q_flex = q_flex.transpose(1, 2)
         k_flex = k_flex.transpose(1, 2)
         v_flex = v_flex.transpose(1, 2)
-        # print(f"positions_flex after loading cache: {positions_flex}")
 
         # 2) Use kv cache to compute the attention output
         if not is_prefill:
@@ -572,6 +592,20 @@ class SWA(nn.Module):
             KV_LEN=seqlen_kv,
             device=query.device,
         )  # bool [num_seqs, num_heads_q_local, seqlen_q, seqlen_kv]
+        dense_mask = create_mask(
+            get_sliding_window_with_sink_and_padding_causal_mask(
+                positions=positions_flex,
+                window_size=self.config.window_size,
+                num_sink_tokens=self.config.num_sink_tokens,
+            ),
+            B=num_seqs,
+            H=self.num_heads_q_local,
+            Q_LEN=seqlen_q,
+            KV_LEN=seqlen_kv,
+            device=query.device,
+        )
+        print_dense_mask(dense_mask, num_seqs)
+
         # TODO check if there are recompiles or if the sequence lengths change on the fly
         # Compute sliding window attention with sinks
         # We use the same flex_attention function for both prefill and decode,
@@ -593,14 +627,10 @@ class SWA(nn.Module):
             cu_seqlens_q=cu_seqlens_q,
             sliding_window_block_table=sliding_window_block_table,
         )
-
+        # (num_seqs, seqlen_q, num_heads_q_local, head_size) -> (num_seqs, num_heads_q_local, seqlen_q, head_size)
+        attn_output = attn_output.transpose(1, 2)
         # Re-organize the output from (num_seqs, num_heads_q_local, seqlen_q, head_size) back to (N, num_heads_q_local, head_size)
-        attn_output = attn_output.transpose(
-            1, 2
-        )  # (num_seqs, seqlen_q, num_heads_q_local, head_size) -> (num_seqs, num_heads_q_local, seqlen_q, head_size)
-        out = batch_to_seqs(
-            attn_output, cu_seqlens=cu_seqlens_q
-        )  # (N, num_heads_q_local, head_size)
+        out = batch_to_seqs(attn_output, cu_seqlens=cu_seqlens_q)
         assert out.shape == query.shape, (
             f"Output shape must be the same as query shape {(N, self.num_heads_q_local, self.config.head_size)}, but got {out.shape}"
         )
