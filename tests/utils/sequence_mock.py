@@ -10,6 +10,12 @@ import torch
 class SequenceBatch:
     """Container for one SWA-ready batch description.
 
+    For the original sequence coordinates we assume the sequences are concatenated in batch order
+    E.g. for 2 sequences:
+    seqs:             [S0, S0, S0, S1, S1, S1, S1]
+    positions:        [0,  1,  2,  0,  1,  2,  3]  (relative to each sequence)
+    global_positions: [0,  1,  2,  3,  4,  5,  6]  (absolute in concatenated batch)
+
     Attributes:
             positions: Flattened token positions for all query tokens in batch order.
             cu_seqlens_q: Cumulative query lengths (shape: num_seqs + 1).
@@ -19,6 +25,7 @@ class SequenceBatch:
             seqlens_q: Per-sequence query lengths.
             seqlens_k: Per-sequence key/value lengths (prefix-aware).
             starts: Per-sequence start offsets used to build this batch.
+            global_positions: Flattened token positions in global batch coordinates.
     """
 
     positions: torch.Tensor
@@ -29,6 +36,7 @@ class SequenceBatch:
     seqlens_q: list[int]
     seqlens_k: list[int]
     starts: list[int]
+    global_positions: torch.Tensor
 
     def as_swa_inputs(self) -> dict[str, torch.Tensor | int]:
         """Return the fields typically passed to `SWA.forward` as keyword arguments."""
@@ -61,9 +69,9 @@ class SequenceBatch:
         v: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Select the appropriate query/key/value slices for this batch from full tensors."""
-        q_selected = q[self.positions]
-        k_selected = k[self.positions]
-        v_selected = v[self.positions]
+        q_selected = q[self.global_positions]
+        k_selected = k[self.global_positions]
+        v_selected = v[self.global_positions]
         return q_selected, k_selected, v_selected
 
 
@@ -83,7 +91,6 @@ class SequenceMock:
         sequence_lengths: Sequence[int],
         *,
         device: torch.device | str | None = None,
-        dtype: torch.dtype = torch.int64,
     ) -> None:
         if len(sequence_lengths) == 0:
             raise ValueError("sequence_lengths must contain at least one sequence")
@@ -93,7 +100,6 @@ class SequenceMock:
             raise ValueError("sequence lengths must be non-negative")
 
         self.device = device
-        self.dtype = dtype
         self._cursor = [0 for _ in self._sequence_lengths]
 
     @property
@@ -154,6 +160,12 @@ class SequenceMock:
         Each sequence contributes tokens in `[start, start + length)`. The returned
         `cu_seqlens_k` is prefix-aware and uses `start + length` per sequence.
 
+        For the original sequence coordinates we assume the sequences are concatenated in batch order
+        E.g. for 2 sequences:
+        seqs:             [S0, S0, S0, S1, S1, S1, S1]
+        positions:        [0,  1,  2,  0,  1,  2,  3]  (relative to each sequence)
+        global_positions: [0,  1,  2,  3,  4,  5,  6]  (absolute in concatenated batch)
+
         Args:
                 starts: Per-sequence start offsets in original sequence coordinates.
                 lengths: Per-sequence query lengths to include.
@@ -182,6 +194,9 @@ class SequenceMock:
         positions_flat: list[int] = []
         seqlens_q: list[int] = []
         seqlens_k: list[int] = []
+
+        global_positions_flat: list[int] = []
+        prev_seqs_offset = 0
 
         for seq_idx, (start, length, total_length) in enumerate(
             zip(starts_list, lengths_list, self._sequence_lengths)
@@ -213,14 +228,21 @@ class SequenceMock:
             seqlens_q.append(length)
             seqlens_k.append(start + length)
             positions_flat.extend(range(start, start + length))
+            global_positions_flat.extend(
+                range(prev_seqs_offset + start, prev_seqs_offset + start + length)
+            )
+            prev_seqs_offset += total_length
 
         cu_seqlens_q = torch.tensor(
-            [0] + seqlens_q, dtype=self.dtype, device=self.device
+            [0] + seqlens_q, dtype=torch.int64, device=self.device
         ).cumsum(0)
         cu_seqlens_k = torch.tensor(
-            [0] + seqlens_k, dtype=self.dtype, device=self.device
+            [0] + seqlens_k, dtype=torch.int64, device=self.device
         ).cumsum(0)
-        positions = torch.tensor(positions_flat, dtype=self.dtype, device=self.device)
+        positions = torch.tensor(positions_flat, dtype=torch.int64, device=self.device)
+        global_positions = torch.tensor(
+            global_positions_flat, dtype=torch.int64, device=self.device
+        )
 
         if advance:
             self._cursor = [
@@ -236,4 +258,5 @@ class SequenceMock:
             seqlens_q=seqlens_q,
             seqlens_k=seqlens_k,
             starts=starts_list,
+            global_positions=global_positions,
         )
