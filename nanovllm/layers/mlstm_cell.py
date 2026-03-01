@@ -117,7 +117,10 @@ class mLSTMCache:
             self.m_cache.zero_()
 
     def allocate_cache(
-        self, num_cache_blocks: int, dtype: torch.dtype, device: torch.device
+        self,
+        num_cache_blocks: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.float32,
     ) -> None:
         # We need to fill the cache with zeros when allocating, because the mLSTM kernels will read from the cache before writing to it,
         # and we want to make sure the initial states are zeros.
