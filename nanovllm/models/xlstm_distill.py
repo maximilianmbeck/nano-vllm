@@ -241,7 +241,7 @@ class xLSTMAttentionSWALayer(nn.Module):
             cu_seqlens_k=context.cu_seqlens_k,
             max_seqlen_q=context.max_seqlen_q,
             max_seqlen_k=context.max_seqlen_k,
-            sliding_window_block_table=context.memory_state_tables,
+            cache_block_table=context.cache_block_table,
         )  # (N, num_heads_q_local, head_size)
 
         # 2) mLSTM Branch:
@@ -268,7 +268,7 @@ class xLSTMAttentionSWALayer(nn.Module):
             positions=positions,
             cu_seqlens=context.cu_seqlens_q,  # keys and values have the same sequence lengths
             max_seqlen=context.max_seqlen_q,
-            memory_state_table=context.memory_state_tables,  # (N_seqs,) mapping from sequence index to cache slot index for the mLSTM state
+            cache_block_table=context.cache_block_table,  # (N_seqs,) mapping from sequence index to cache slot index for the mLSTM state
         )  # (N, num_heads_q_local, head_size)
 
         # 3) Merge branches with blending gate

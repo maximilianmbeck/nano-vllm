@@ -4,7 +4,6 @@ import torch
 from torch import nn
 from torch.nn.attention.flex_attention import (
     create_block_mask,
-    create_mask,
     flex_attention,
 )
 
@@ -87,7 +86,6 @@ class SWACache:
         device: torch.device | None = None,
         num_cache_blocks: int | None = None,
     ) -> None:
-        self.cache: torch.Tensor | None = None
         self.dtype = dtype
         self.device = device
 
@@ -107,9 +105,8 @@ class SWACache:
         self._v_cache = torch.tensor([])
         # Cache positions will store the original sequence positions of the cached key and value tensors.
         # This is necessary to correctly apply the sliding window mechanism during causal attention computation.
-        self._cache_positions = torch.tensor(
-            []
-        )  # shape: (num_cache_blocks, total_cache_size)
+        # shape: (num_cache_blocks, total_cache_size)
+        self._cache_positions = torch.tensor([])
 
         # cache_len will track the total number of tokens (or the sequence length) processed so far,
         # which is needed to determine the correct positions for new key and value tensors in the cache.
@@ -155,9 +152,14 @@ class SWACache:
             and self._cache_positions.numel() > 0
         )
 
-    def reset(self) -> None:
-        self.cache_len.zero_()
-        self.cache_idx.zero_()
+    def reset(self, cache_block_idx: int | None = None) -> None:
+        """Reset the cache. If cache_block_idx is provided, only reset the specified cache block index."""
+        if cache_block_idx is not None:
+            self.cache_len[cache_block_idx] = 0
+            self.cache_idx[cache_block_idx] = 0
+        else:
+            self.cache_len.zero_()
+            self.cache_idx.zero_()
 
     def allocate_cache(
         self, num_cache_blocks: int, dtype: torch.dtype, device: torch.device
@@ -165,25 +167,23 @@ class SWACache:
         self.num_cache_blocks = num_cache_blocks
         self.dtype = dtype
         self.device = device
-        k_cache = torch.full(
+        k_cache = torch.empty(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
                 self.num_heads_kv,
                 self.head_size,
             ),
-            fill_value=float("nan"),
             dtype=self.dtype,
             device=self.device,
         )
-        v_cache = torch.full(
+        v_cache = torch.empty(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
                 self.num_heads_kv,
                 self.head_size,
             ),
-            fill_value=float("nan"),
             dtype=self.dtype,
             device=self.device,
         )
@@ -244,7 +244,7 @@ class SWACache:
         positions: torch.Tensor,
         cu_seqlens_q: torch.Tensor,
         cu_seqlens_k: torch.Tensor,
-        sliding_window_block_table: torch.Tensor | None = None,
+        cache_block_table: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -253,7 +253,7 @@ class SWACache:
             positions: (num_seqs, max_seqlen+total_cache_size) tensor of position indices for each token in each sequence in the batch.
             cu_seqlens_q: (num_seqs + 1,) tensor of cumulative sequence lengths for the queries in the batch, used to organize the keys and values into sequences.
             cu_seqlens_k: (num_seqs + 1,) tensor of cumulative sequence lengths for the keys in the batch, used to determine the physical cache size.
-            sliding_window_block_table: (num_seqs,) tensor of sliding window block indices for each sequence in the batch.
+            cache_block_table: (num_seqs,) tensor of cache block indices for each sequence in the batch.
 
         Returns:
             The *inplace* updateded key, value and position tensors.
@@ -267,12 +267,10 @@ class SWACache:
                 "Cache is not allocated yet. Please call allocate_cache() before loading the cache."
             )
 
-        if sliding_window_block_table is None:
-            # If no sliding window block table is provided, we assume a direct mapping between sequence indices and cache blocks.
+        if cache_block_table is None:
+            # If no cache block table is provided, we assume a direct mapping between sequence indices and cache blocks.
             # In this case, the i-th sequence in the batch corresponds to the i-th cache block in the SWA cache.
-            sliding_window_block_table = torch.arange(
-                len(cu_seqlens_q) - 1, device=key.device
-            )
+            cache_block_table = torch.arange(len(cu_seqlens_q) - 1, device=key.device)
 
         for seq_idx in range(len(cu_seqlens_q) - 1):
             seq_start_q = cu_seqlens_q[seq_idx].item()
@@ -288,7 +286,7 @@ class SWACache:
                 f"Sequence length for sequence index {seq_idx} is zero. Please check the cu_seqlens_k tensor."
             )
             # The physical cache size is determined by the total cache size of the SWA mechanism
-            cache_block_idx = sliding_window_block_table[seq_idx].item()
+            cache_block_idx = cache_block_table[seq_idx].item()
             num_cached_tokens = min(seqlen_k - seqlen_q, self.total_cache_size)
             if num_cached_tokens > 0:
                 key[seq_idx, seqlen_q : seqlen_q + num_cached_tokens, :, :] = (
@@ -309,7 +307,7 @@ class SWACache:
         value: torch.Tensor,
         positions: torch.Tensor,
         cu_seqlens_q: torch.Tensor,
-        sliding_window_block_table: torch.Tensor | None = None,
+        cache_block_table: torch.Tensor | None = None,
     ) -> None:
         """
         We update the cache with the "flattened" keys and values, which are of shape (N, num_heads_kv, head_size),
@@ -320,7 +318,7 @@ class SWACache:
             value: (N, num_heads_kv, head_size) tensor of value vectors for
             positions: (N,) tensor of position indices for each token in each sequence
             cu_seqlens_q: (num_seqs + 1,) tensor of cumulative sequence lengths for the queries in the batch, used to organize the keys and values into sequences.
-            sliding_window_block_table: (num_seqs,) tensor of sliding window block indices for each sequence in the batch.
+            cache_block_table: (num_seqs,) tensor of cache block indices for each sequence in the batch.
         """
 
         if not self.is_cache_allocated:
@@ -342,13 +340,11 @@ class SWACache:
             "Batch size must be greater than zero. Please check the cu_seqlens_q tensor."
         )
 
-        if sliding_window_block_table is None:
-            sliding_window_block_table = torch.arange(
-                len(cu_seqlens_q) - 1, device=key.device
-            )
+        if cache_block_table is None:
+            cache_block_table = torch.arange(len(cu_seqlens_q) - 1, device=key.device)
         else:
-            assert len(sliding_window_block_table) == bsz, (
-                f"Length of sliding_window_block_table must be equal to batch size ({bsz}), but got {len(sliding_window_block_table)}"
+            assert len(cache_block_table) == bsz, (
+                f"Length of cache_block_table must be equal to batch size ({bsz}), but got {len(cache_block_table)}"
             )
 
         for seq_idx in range(bsz):
@@ -359,7 +355,7 @@ class SWACache:
                 f"Sequence length for sequence index {seq_idx} is zero. Please check the cu_seqlens_q tensor."
             )
 
-            cache_block_idx = sliding_window_block_table[seq_idx].item()
+            cache_block_idx = cache_block_table[seq_idx].item()
 
             cache_sink_indices = torch.tensor([], dtype=torch.int64)
             cache_window_indices = torch.tensor([], dtype=torch.int64)
@@ -490,7 +486,7 @@ class SWA(nn.Module):
         cu_seqlens_k: torch.Tensor,
         max_seqlen_q: int,
         max_seqlen_k: int | None = None,
-        sliding_window_block_table: torch.Tensor | None = None,
+        cache_block_table: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         In the following batch_size denotes the number of sequences (of arbitrary length) in the
@@ -511,7 +507,7 @@ class SWA(nn.Module):
             cu_seqlens_k: cumulative sequence lengths for the keys/values (ndim=1), len = batch_size + 1 (first element is 0). Used for prefill and decode with prefix cache.
             max_seqlen_q: maximum sequence length for the queries in the batch. Used for prefill and decode with prefix cache.
             max_seqlen_k: maximum sequence length for the keys/values in the batch. Used for prefill and decode with prefix cache.
-            sliding_window_block_table: table of sliding window blocks for each sequence in the batch.
+            cache_block_table: table of cache blocks for each sequence in the batch.
                     If None, we assume the sequence_idx (in the batch dimension) is the mapping to cache block idx.
                     In other words for every sequence in the batch, we have a corresponding cache block in the SWA cache where its keys and values are stored.
                     Used for testing.
@@ -561,7 +557,7 @@ class SWA(nn.Module):
             positions=positions_flex,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
-            sliding_window_block_table=sliding_window_block_table,
+            cache_block_table=cache_block_table,
         )
 
         num_seqs, seqlen_q, _, _ = q_flex.shape
@@ -592,19 +588,6 @@ class SWA(nn.Module):
             KV_LEN=seqlen_kv,
             device=query.device,
         )  # bool [num_seqs, num_heads_q_local, seqlen_q, seqlen_kv]
-        dense_mask = create_mask(
-            get_sliding_window_with_sink_and_padding_causal_mask(
-                positions=positions_flex,
-                window_size=self.config.window_size,
-                num_sink_tokens=self.config.num_sink_tokens,
-            ),
-            B=num_seqs,
-            H=self.num_heads_q_local,
-            Q_LEN=seqlen_q,
-            KV_LEN=seqlen_kv,
-            device=query.device,
-        )
-        print_dense_mask(dense_mask, num_seqs)
 
         # TODO check if there are recompiles or if the sequence lengths change on the fly
         # Compute sliding window attention with sinks
@@ -625,7 +608,7 @@ class SWA(nn.Module):
             value=value,
             positions=positions,
             cu_seqlens_q=cu_seqlens_q,
-            sliding_window_block_table=sliding_window_block_table,
+            cache_block_table=cache_block_table,
         )
         # (num_seqs, seqlen_q, num_heads_q_local, head_size) -> (num_seqs, num_heads_q_local, seqlen_q, head_size)
         attn_output = attn_output.transpose(1, 2)
