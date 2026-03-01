@@ -15,6 +15,7 @@ from tqdm import tqdm
 from nanovllm.layers.activation import SoftCap
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
+from nanovllm.layers.interface import ModuleWithCache
 from nanovllm.layers.linear import QKVIFBParallelLinear, RowParallelLinear, divide
 from nanovllm.layers.linear_headwise import (
     HeadwiseParallelLinear,
@@ -118,7 +119,7 @@ class xLSTMDistillConfig:
     """Whether to tie the input and output word embedding weights."""
 
 
-class xLSTMAttentionSWALayer(nn.Module):
+class xLSTMAttentionSWALayer(ModuleWithCache):
     def __init__(
         self,
         config_mlstm_cell: mLSTMCellConfig,

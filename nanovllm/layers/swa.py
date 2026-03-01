@@ -7,6 +7,7 @@ from torch.nn.attention.flex_attention import (
     flex_attention,
 )
 
+from nanovllm.layers.interface import Cache
 from nanovllm.layers.linear import divide
 from nanovllm.layers.utils import batch_to_seqs, seqs_to_batch
 
@@ -66,7 +67,7 @@ def _get_cache_indices(
     return indices
 
 
-class SWACache:
+class SWACache(Cache):
     def __init__(
         self,
         num_heads_kv: int,
@@ -162,8 +163,14 @@ class SWACache:
             self.cache_idx.zero_()
 
     def allocate_cache(
-        self, num_cache_blocks: int, dtype: torch.dtype, device: torch.device
+        self,
+        num_cache_blocks: int,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
+        if dtype is None:
+            dtype = self.dtype if self.dtype is not None else torch.bfloat16
+
         self.num_cache_blocks = num_cache_blocks
         self.dtype = dtype
         self.device = device

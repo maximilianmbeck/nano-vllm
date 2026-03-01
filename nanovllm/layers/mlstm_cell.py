@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from nanovllm.layers.activation import SoftCap
+from nanovllm.layers.interface import Cache
 from nanovllm.layers.linear import divide
 from nanovllm.layers.normalization import MultiHeadLayerNorm
 from nanovllm.layers.utils import batch_to_seqs, seqs_to_batch
@@ -47,7 +48,7 @@ class mLSTMCellConfig:
     """Configuration of the mLSTM backend."""
 
 
-class mLSTMCache:
+class mLSTMCache(Cache):
     def __init__(
         self,
         num_heads: int,
@@ -119,9 +120,11 @@ class mLSTMCache:
     def allocate_cache(
         self,
         num_cache_blocks: int,
-        device: torch.device,
-        dtype: torch.dtype = torch.float32,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
+        if dtype is None:
+            dtype = self.dtype if self.dtype is not None else torch.float32
         # We need to fill the cache with zeros when allocating, because the mLSTM kernels will read from the cache before writing to it,
         # and we want to make sure the initial states are zeros.
         self.c_cache = torch.zeros(
@@ -143,7 +146,7 @@ class mLSTMCache:
             (num_cache_blocks,), dtype=torch.int64, device="cpu"
         )
 
-    def load_cache(
+    def load_cache_(
         self,
         cu_seqlens_q: torch.Tensor,
         cu_seqlens_k: torch.Tensor,
@@ -307,7 +310,7 @@ class mLSTMCell(nn.Module):
             1, 2
         )
 
-        c_initial, n_initial, m_initial = self.cache.load_cache(
+        c_initial, n_initial, m_initial = self.cache.load_cache_(
             cu_seqlens_q=cu_seqlens,
             cu_seqlens_k=cu_seqlens,
             cache_block_table=cache_block_table,
