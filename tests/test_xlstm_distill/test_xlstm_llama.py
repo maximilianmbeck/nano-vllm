@@ -1,11 +1,13 @@
 import json
 import logging
+from dataclasses import asdict
 
 import pytest
 import torch
 
 from nanovllm.models.xlstm_distill import (
     convert_xlstm_distill_checkpoint,
+    create_xlstm_distill_config,
     xLSTMDistillConfig,
     xLSTMDistillForCausalLM,
 )
@@ -116,7 +118,7 @@ def instantiate_xlstm_distill_llama_ref_model(
     return xlstm_llama_ref, xlstm_llama_ref_config
 
 
-def test_xlstm_distill__checkpoint_conversion_and_loading(
+def test_checkpoint_conversion_and_loading(
     test_output_folder,
     test_session_folder,  # Does logger setup and provides a unique folder for this test session
     overwrite_checkpoints: bool = False,
@@ -182,8 +184,30 @@ def test_xlstm_distill__checkpoint_conversion_and_loading(
     assert True
 
 
+def test_xlstm_llama_cache_allocation(test_output_folder, test_session_folder):
+    config = XLSTMLlamaConfig(
+        attention_config=default_attention_config,
+        **model_config,
+    )
+    xlstm_distill_cfg = create_xlstm_distill_config(config.to_dict())
+    xlstm_distill_cfg.num_blocks = 3  # Set num_blocks to 4 for testing
+    xlstm_distill_model = xLSTMDistillForCausalLM(
+        xlstm_distill_cfg, tp_rank=0, tp_size=1
+    )
+    num_cache_blocks = 4
+    cache_dict = xlstm_distill_model.allocate_cache(num_cache_blocks=num_cache_blocks)
+    for key, value in cache_dict.items():
+        for tn, tensor in value.items():
+            LOGGER.info(
+                f"{key} - {tn}: {tensor.shape}, dtype={tensor.dtype}, device={tensor.device}"
+            )
+    assert len(cache_dict) == xlstm_distill_cfg.num_blocks, (
+        f"Expected {num_cache_blocks} cache blocks, got {len(cache_dict)}"
+    )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU.")
-def test_xlstm_distill__xlstm_llama_ref_logit_match__no_tp(
+def test_xlstm_llama_ref_logit_match__no_tp(
     test_output_folder,
     test_session_folder,  # Does logger setup and provides a unique folder for this test session
     seq_lens: list = [17],  # [2, 17, 5], [33], # TODO get 33 to work
@@ -252,6 +276,8 @@ def test_xlstm_distill__xlstm_llama_ref_logit_match__no_tp(
     xlstm_distill_model = xLSTMDistillForCausalLM(
         xlstm_distill_config, tp_rank=0, tp_size=1
     )
+
+    xlstm_distill_model.allocate_cache(num_cache_blocks=len(seq_lens))
 
     load_model(xlstm_distill_model, str(converted_checkpoint_folder))
 
