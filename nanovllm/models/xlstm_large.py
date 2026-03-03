@@ -7,6 +7,7 @@ from torch import nn
 from nanovllm.layers.activation import SoftCap
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
+from nanovllm.layers.interface import ModelWithCache
 from nanovllm.layers.linear import QKVOIFParallelLinear, RowParallelLinear, divide
 from nanovllm.layers.mlstm_cell import mLSTMCell, mLSTMCellConfig
 from nanovllm.layers.normalization import RMSNorm
@@ -292,7 +293,7 @@ class xLSTMLargeModel(nn.Module):
         return hidden_states
 
 
-class xLSTMLargeForCausalLM(nn.Module):
+class xLSTMLargeForCausalLM(ModelWithCache):
     config_class = xLSTMLargeConfig
 
     packed_modules_mapping = {

@@ -1,4 +1,6 @@
+import re
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from typing import Generic, Protocol, TypeVar, runtime_checkable
 
 import torch
@@ -122,19 +124,12 @@ class Cache(ABC, Generic[TCacheState]):
         pass
 
     @abstractmethod
-    def initialize_cache(self, *args, **kwargs) -> None:
-        """
-        Initializes the cache with the given arguments. The arguments should contain the cache tensors with the names and shapes specified by the `tensor_names` and `tensor_shapes` methods.
-        """
-        pass
-
-    @abstractmethod
     def allocate_cache(
         self,
         num_cache_blocks: int,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> None:
+    ) -> dict[str, dict[str, torch.Tensor]]:
         """
         Allocates the cache for the module. The cache is used to store intermediate results during inference.
         The number of cache blocks indicates the maximum number of sequences that can be processed in parallel.
@@ -164,22 +159,50 @@ class LayerWithCache(Protocol):
     cache: Cache | None
 
 
-class ModuleWithCache(ABC, nn.Module):
+class ModelWithCache(nn.Module):
     def allocate_cache(
         self,
         num_cache_blocks: int,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> None:
+    ) -> dict[int, dict[str, torch.Tensor]]:
         """
-        Allocates the cache for the module. The cache is used to store intermediate results during inference.
-        The number of cache blocks indicates the maximum number of sequences that can be processed in parallel.
+        Allocates all caches for all modules in the model.
+
+        We parse the layer idx from the module name, and use the layer idx to determine the cache block idx to allocate the cache for.
+        Assumes that every cache type occurs only once per layer, and the tensor names are unique across different cache types, so that we can use the tensor names to determine the cache type to allocate the cache for.
+
+
+        Returns:
+            A dictionary of cache tensors for each layer, where the keys are the layer indexes and the values are dictionaries of cache tensors for that layer.
         """
         device = next(self.parameters()).device if device is None else device
         dtype = next(self.parameters()).dtype if dtype is None else dtype
 
-        for module in self.modules():
+        cache_dict: dict[int, dict[str, torch.Tensor]] = defaultdict(dict)
+
+        layer_idx_pattern = re.compile(r"\.(\d+)\.")
+
+        for name, module in self.named_modules():
             if isinstance(module, LayerWithCache) and module.cache is not None:
-                module.cache.allocate_cache(
+                # Parse the layer idx from the module name using regex
+                match = layer_idx_pattern.search(name)
+                assert match is not None, (
+                    f"Module name {name} does not contain a layer index. Expected format: '.*.XXX..*' where XXX is the layer index."
+                )
+
+                layer_idx = int(match.group(1))
+
+                module_cache = module.cache.allocate_cache(
                     num_cache_blocks, device=device, dtype=dtype
                 )
+                # Make sure that tensor names are unique across different cache types, so that we can use the tensor names to determine the cache type to allocate the cache for.
+                for tensor_name in module_cache.keys():
+                    for existing_tensor_name in cache_dict[layer_idx].keys():
+                        assert tensor_name != existing_tensor_name, (
+                            f"Tensor name {tensor_name} in module {name} is not unique across different cache types in layer {layer_idx}. Please make sure that tensor names are unique across different cache types, so that we can use the tensor names to determine the cache type to allocate the cache for."
+                        )
+
+                cache_dict[layer_idx].update(module_cache)
+
+        return dict(cache_dict)

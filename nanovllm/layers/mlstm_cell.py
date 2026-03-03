@@ -87,17 +87,17 @@ class mLSTMCache(Cache[mLSTMCacheState]):
         num_heads: int,
         head_size_qk: int,
         head_size_v: int,
+        state_dtype: torch.dtype | None = torch.float32,
         c_cache: torch.Tensor
         | None = None,  # shape: (num_memory_state_slots, num_heads, head_size_qk, head_size_v)
         n_cache: torch.Tensor
         | None = None,  # shape: (num_memory_state_slots, num_heads, head_size_qk)
         m_cache: torch.Tensor
         | None = None,  # shape: (num_memory_state_slots, num_heads, 1)
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = torch.float32,
         num_cache_blocks: int | None = None,
     ) -> None:
 
+        self.state_dtype = state_dtype
         self.num_heads = num_heads
         self.head_size_qk = head_size_qk
         self.head_size_v = head_size_v
@@ -144,23 +144,25 @@ class mLSTMCache(Cache[mLSTMCacheState]):
             self.m_cache.zero_()
         self._cache_state.reset(cache_block_idx)
 
-    def initialize_cache(
-        self, c_cache: torch.Tensor, n_cache: torch.Tensor, m_cache: torch.Tensor
-    ) -> None:
-        self.c_cache = c_cache
-        self.n_cache = n_cache
-        self.m_cache = m_cache
-        self._cache_state.initialize(num_cache_blocks=c_cache.shape[0])
-        self.num_cache_blocks = c_cache.shape[0]
+    # def initialize_cache(
+    #     self, c_cache: torch.Tensor, n_cache: torch.Tensor, m_cache: torch.Tensor
+    # ) -> None:
+    #     self.c_cache = c_cache
+    #     self.n_cache = n_cache
+    #     self.m_cache = m_cache
+    #     self._cache_state.initialize(num_cache_blocks=c_cache.shape[0])
+    #     self.num_cache_blocks = c_cache.shape[0]
 
     def allocate_cache(
         self,
         num_cache_blocks: int,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> None:
-        if dtype is None:
-            dtype = torch.float32
+    ) -> dict[str, torch.Tensor]:
+        # The configured inference state dtype takes precedence over the provided dtype,
+        # because the mLSTM kernels require a specific dtype for the states to work correctly.
+        if self.state_dtype is not None:
+            dtype = self.state_dtype
         # We need to fill the cache with zeros when allocating, because the mLSTM kernels will read from the cache before writing to it,
         # and we want to make sure the initial states are zeros.
         self.c_cache = torch.zeros(
@@ -180,6 +182,11 @@ class mLSTMCache(Cache[mLSTMCacheState]):
         )
         self._cache_state.initialize(num_cache_blocks=num_cache_blocks)
         self.num_cache_blocks = num_cache_blocks
+
+        return {
+            cache_tensor_name: getattr(self, cache_tensor_name)
+            for cache_tensor_name in self.tensor_names()
+        }
 
     def load_cache_(
         self,
@@ -292,6 +299,7 @@ class mLSTMCell(nn.Module):
             num_heads=self.num_heads,
             head_size_v=config.head_size_v,
             head_size_qk=config.head_size_qk or config.head_size_v,
+            state_dtype=getattr(torch, config.mlstm_backend.inference_state_dtype),
         )
 
     def forward(

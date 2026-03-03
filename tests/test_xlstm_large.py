@@ -57,9 +57,47 @@ def instantiate_xlstm_large_ref_model(
     return xlstm_ref, xlstm_ref_config
 
 
+def test_cache_allocation(
+    test_output_folder,
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+):
+
+    xlstm_ref_config = xLSTMLargeConfigRef(
+        embedding_dim=1024,
+        num_heads=4,
+        num_blocks=4,
+        vocab_size=2048,
+        return_last_states=True,
+        mode="inference",
+        chunkwise_kernel="chunkwise--triton_limit_chunk",  # xl_chunk == TFLA kernels
+        sequence_kernel="native_sequence__triton",
+        step_kernel="triton",
+        weight_mode="single",
+        qk_dim_factor=0.5,
+        v_dim_factor=1.0,
+        chunk_size=64,
+    )
+
+    # Run the nano vLLM xLSTM large model
+    xlstm_large_config = create_xlstm_large_model_config(asdict(xlstm_ref_config))
+    xlstm_large = xLSTMLargeForCausalLM(xlstm_large_config, tp_rank=0, tp_size=1)
+    xlstm_large.to(device="cuda", dtype=torch.float16)
+
+    allocated_caches = xlstm_large.allocate_cache(num_cache_blocks=13)
+    assert len(allocated_caches) == xlstm_large_config.num_blocks
+    for layer_idx, cache_dict in allocated_caches.items():
+        for tensor_name, tensor in cache_dict.items():
+            LOGGER.info(
+                f"Layer {layer_idx} - {tensor_name}: shape={tensor.shape}, dtype={tensor.dtype}, device={tensor.device}"
+            )
+            assert tensor.shape[0] == 13, (
+                f"Cache tensor {tensor_name} in layer {layer_idx} has insufficient cache blocks allocated: expected at least 13, got {tensor.shape[0]}"
+            )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU.")
 @pytest.mark.parametrize("seq_lens", [[2, 17, 5, 33], [1, 1, 1, 1]])
-def test_xlstm_large__xlstm_ref_logit_match__no_tp(
+def test__xlstm_ref_logit_match__no_tp(
     test_output_folder,
     test_session_folder,  # Does logger setup and provides a unique folder for this test session
     seq_lens: list,
