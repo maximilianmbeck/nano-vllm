@@ -734,14 +734,14 @@ def _convert_xlstm_distill_state_dict(
         block_key_map, block_tensor_map = get_block_keys_and_weights_for_map(
             block_idx, load_weight_map=load_weight_map, state_dict=state_dict
         )
-
+        prev_dtype = block_tensor_map["w_q"].dtype
         # Merge bgate weights and biases for this block
         merged_w_bgate, merged_b_bgate = merge_bgate_projection_weights_and_biases(
-            w_q=block_tensor_map["w_q"],
-            w_k=block_tensor_map["w_k"],
-            w_v=block_tensor_map["w_v"],
-            w_bgate=block_tensor_map["w_bgate"],
-            b_bgate=block_tensor_map["b_bgate"],
+            w_q=block_tensor_map["w_q"].float(),
+            w_k=block_tensor_map["w_k"].float(),
+            w_v=block_tensor_map["w_v"].float(),
+            w_bgate=block_tensor_map["w_bgate"].float(),
+            b_bgate=block_tensor_map["b_bgate"].float(),
             num_heads_q=num_heads_q,
             num_heads_kv=num_heads_kv,
             head_size=head_size,
@@ -749,7 +749,9 @@ def _convert_xlstm_distill_state_dict(
         )
 
         # Update the state dict in place with the merged weights and biases
-        state_dict[block_key_map["w_bgate"]] = merged_w_bgate
-        state_dict[block_key_map["b_bgate"]] = merged_b_bgate
+        state_dict[block_key_map["w_bgate"]] = merged_w_bgate.to(dtype=prev_dtype)
+        state_dict[block_key_map["b_bgate"]] = (
+            merged_b_bgate.to(dtype=prev_dtype) if merged_b_bgate is not None else None
+        )
 
     return dict(file_key_map), state_dict
