@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from nanovllm.layers.activation import SoftCap
-from nanovllm.layers.interface import Cache
+from nanovllm.layers.interface import Cache, CacheState
 from nanovllm.layers.linear import divide
 from nanovllm.layers.normalization import MultiHeadLayerNorm
 from nanovllm.layers.utils import batch_to_seqs, seqs_to_batch
@@ -48,6 +48,39 @@ class mLSTMCellConfig:
     """Configuration of the mLSTM backend."""
 
 
+@dataclass
+class mLSTMCacheState(CacheState):
+    # cache_len will track the total number of tokens (or the sequence length) processed so far,
+    # which is needed to determine the correct positions for new key and value tensors in the cache.
+    cache_len: torch.Tensor = field(
+        default_factory=lambda: torch.tensor([], dtype=torch.int64)
+    )  # shape: (num_cache_blocks,)
+
+    def initialize(self, num_cache_blocks: int) -> None:
+        self.cache_len = torch.zeros(
+            (num_cache_blocks,), dtype=torch.int64, device="cpu"
+        )
+
+    def reset(self, cache_block_idx: int | None = None) -> None:
+        if cache_block_idx is not None:
+            self.cache_len[cache_block_idx] = 0
+        else:
+            self.cache_len.zero_()
+
+
+def update_mlstm_cache_state(
+    state: mLSTMCacheState,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    cache_block_table: torch.Tensor,
+) -> mLSTMCacheState:
+    cache_len_new = (
+        state.cache_len[cache_block_table]
+        + (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).cpu()
+    )  # Update cache lengths
+    return mLSTMCacheState(cache_len=cache_len_new)
+
+
 class mLSTMCache(Cache):
     def __init__(
         self,
@@ -64,8 +97,6 @@ class mLSTMCache(Cache):
         dtype: torch.dtype | None = torch.float32,
         num_cache_blocks: int | None = None,
     ) -> None:
-        self.dtype = dtype
-        self.device = device
 
         self.num_heads = num_heads
         self.head_size_qk = head_size_qk
@@ -73,17 +104,13 @@ class mLSTMCache(Cache):
 
         self.num_cache_blocks = num_cache_blocks
 
-        # cache_len will track the total number of tokens (or the sequence length) processed so far,
-        # which is needed to determine the correct positions for new key and value tensors in the cache.
-        self.cache_len = torch.tensor([])  # shape: (num_cache_blocks,)
+        self._cache_state: mLSTMCacheState = mLSTMCacheState()
 
         if c_cache is not None and n_cache is not None and m_cache is not None:
             assert c_cache.shape[1:] == (num_heads, head_size_qk, head_size_v)
             assert n_cache.shape[1:] == (num_heads, head_size_qk)
             assert m_cache.shape[1:] == (num_heads, 1)
 
-            self.dtype = c_cache.dtype
-            self.device = c_cache.device
             self.c_cache = c_cache
             self.n_cache = n_cache
             self.m_cache = m_cache
@@ -92,30 +119,39 @@ class mLSTMCache(Cache):
             assert n_cache.shape[0] == self.num_cache_blocks
             assert m_cache.shape[0] == self.num_cache_blocks
 
-            self.cache_len = torch.zeros(
-                (self.num_cache_blocks,), dtype=torch.int64, device="cpu"
-            )
+            self._cache_state.initialize(num_cache_blocks=self.num_cache_blocks)
 
-    @property
-    def is_cache_allocated(self) -> bool:
-        return (
-            self.c_cache.numel() > 0
-            and self.n_cache.numel() > 0
-            and self.m_cache.numel() > 0
-        )
+    @classmethod
+    def tensor_names(cls) -> list[str]:
+        return ["c_cache", "n_cache", "m_cache"]
+
+    def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
+        return {
+            "c_cache": (self.num_heads, self.head_size_qk, self.head_size_v),
+            "n_cache": (self.num_heads, self.head_size_qk),
+            "m_cache": (self.num_heads, 1),
+        }
 
     def reset(self, cache_block_idx: int | None = None) -> None:
         """Reset the cache. If cache_block_idx is provided, only reset the specified cache block index."""
         if cache_block_idx is not None:
-            self.cache_len[cache_block_idx] = 0
             self.c_cache[cache_block_idx].zero_()
             self.n_cache[cache_block_idx].zero_()
             self.m_cache[cache_block_idx].zero_()
         else:
-            self.cache_len.zero_()
             self.c_cache.zero_()
             self.n_cache.zero_()
             self.m_cache.zero_()
+        self._cache_state.reset(cache_block_idx)
+
+    def initialize_cache(
+        self, c_cache: torch.Tensor, n_cache: torch.Tensor, m_cache: torch.Tensor
+    ) -> None:
+        self.c_cache = c_cache
+        self.n_cache = n_cache
+        self.m_cache = m_cache
+        self._cache_state.initialize(num_cache_blocks=c_cache.shape[0])
+        self.num_cache_blocks = c_cache.shape[0]
 
     def allocate_cache(
         self,
@@ -124,7 +160,7 @@ class mLSTMCache(Cache):
         dtype: torch.dtype | None = None,
     ) -> None:
         if dtype is None:
-            dtype = self.dtype if self.dtype is not None else torch.float32
+            dtype = torch.float32
         # We need to fill the cache with zeros when allocating, because the mLSTM kernels will read from the cache before writing to it,
         # and we want to make sure the initial states are zeros.
         self.c_cache = torch.zeros(
@@ -142,9 +178,8 @@ class mLSTMCache(Cache):
             dtype=dtype,
             device=device,
         )
-        self.cache_len = torch.zeros(
-            (num_cache_blocks,), dtype=torch.int64, device="cpu"
-        )
+        self._cache_state.initialize(num_cache_blocks=num_cache_blocks)
+        self.num_cache_blocks = num_cache_blocks
 
     def load_cache_(
         self,
@@ -164,7 +199,7 @@ class mLSTMCache(Cache):
             m_state: (num_seqs, num_heads, 1)
         """
 
-        if not self.is_cache_allocated:
+        if not self.is_cache_allocated_or_initialized:
             raise ValueError("Cache is not allocated.")
 
         if cache_block_table is None:
@@ -197,15 +232,23 @@ class mLSTMCache(Cache):
             cu_seqlens_q: cumulative sequence lengths for the queries (ndim=1), len = batch_size + 1 (first element is 0).
             cu_seqlens_k: cumulative sequence lengths for the keys/values (ndim=1), len = batch_size + 1 (first element is 0).
             cache_block_table: table of cache blocks for each sequence in the batch. If None, we assume direct mapping from sequence index to cache block index.
+            cache_state_new: new cache state to be set after updating the cache.
         """
-        if not self.is_cache_allocated:
+        if not self.is_cache_allocated_or_initialized:
             raise ValueError("Cache is not allocated.")
 
         if cache_block_table is None:
             # If no cache block table is provided, we assume direct mapping from sequence index to cache block index.
             cache_block_table = torch.arange(
-                cu_seqlens_q.shape[0] - 1, device=cu_seqlens_q.device
+                cu_seqlens_q.shape[0] - 1, device="cpu"
             )  # shape: (num_seqs,)
+            # If no cache_block_table is provided, we are in testing mode: We update the state in the forward pass.
+            self._cache_state = update_mlstm_cache_state(
+                self._cache_state,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                cache_block_table=cache_block_table,
+            )
 
         self.c_cache[cache_block_table] = c_state
         self.n_cache[cache_block_table] = n_state

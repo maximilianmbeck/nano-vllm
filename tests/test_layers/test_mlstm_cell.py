@@ -75,6 +75,10 @@ def test_mlstm_single_prefill_match_to_multi_prefill_with_prefix(
         max_seqlen=batch_baseline.max_seqlen_q,
     )
 
+    LOGGER.info(
+        f"Cache state after baseline prefill: {mlstm_baseline.cache.cache_state}"
+    )
+
     mlstm_chunked = mLSTMCell(config, tp_rank=0, tp_size=1).to(device)
     mlstm_chunked.cache.allocate_cache(
         num_cache_blocks=seq_mock.num_sequences,
@@ -99,7 +103,10 @@ def test_mlstm_single_prefill_match_to_multi_prefill_with_prefix(
         cu_seqlens=batch_chunk_1.cu_seqlens_q,
         max_seqlen=batch_chunk_1.max_seqlen_q,
     )
-    LOGGER.info(f"Output chunk 1 shape: {output_chunk_1.shape}")
+    LOGGER.info(
+        f"Output chunk 1 shape: {output_chunk_1.shape}, cache state: {mlstm_chunked.cache.cache_state}"
+    )
+    assert mlstm_chunked.cache.cache_state.cache_len.tolist() == [3, 4, 1]
 
     batch_chunk_2 = seq_mock.next_chunk([5, 12, 1])
     q_chunk_2 = q[batch_chunk_2.global_positions]
@@ -118,12 +125,15 @@ def test_mlstm_single_prefill_match_to_multi_prefill_with_prefix(
         cu_seqlens=batch_chunk_2.cu_seqlens_q,
         max_seqlen=batch_chunk_2.max_seqlen_q,
     )
-    LOGGER.info(f"Output chunk 2 shape: {output_chunk_2.shape}")
+    LOGGER.info(
+        f"Output chunk 2 shape: {output_chunk_2.shape}, cache state: {mlstm_chunked.cache.cache_state}"
+    )
 
     output_chunked = torch.cat([output_chunk_1, output_chunk_2], dim=0)
     LOGGER.info(f"Output baseline shape: {output_baseline.shape}")
     LOGGER.info(f"Output chunked shape: {output_chunked.shape}")
     assert output_baseline.shape == output_chunked.shape
+    assert mlstm_chunked.cache.cache_state.cache_len.tolist() == [8, 16, 2]
 
     reshaped_outputs_positions = reshape_attn_outputs_seqs(
         reference_batch=batch_baseline,

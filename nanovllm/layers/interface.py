@@ -5,20 +5,122 @@ import torch
 from torch import nn
 
 
+class CacheState(Protocol):
+    """
+    Protocol for the cache state, which contains meta information about the cache such as cache_lens or cache_idxs for swa cache.
+    The cache state is typically identical across layers, and can be used to amortize cache state updates across layers, and to move the cache state update calculation out of the critical path of the forward pass of the layer.
+    """
+
+    pass
+
+
 class Cache(ABC):
+    """Abstract base class for cache used in sequence mix layers.
+
+    It assumes:
+    - The Cache operates at the layer level (not model level), i.e. each layer has its own cache, and the cache is not shared across layers.
+      (Though, cache sharing could be implemented on top of this interface, if needed.)
+
+    - A cache has an arbitrary number of tensors, which can be used to store intermediate results during inference.
+      The cache tensors can have different shapes, but the same device and dtype.
+
+    - A cache has a cache state, which determines cache meta information such as cache_lens
+      (the current length of the cache for each sequence in the batch) or cache_idxs for swa cache.
+      --> The cache state is typically identical across layers.
+      --> We abstract the cache state to amortize cache state updates across layers, and to move the cache state update calculation out of the critical path of the forward pass of the layer.
+
+    - Every cache has a fixed number of cache blocks, which indicates the maximum number of sequences that can be processed in parallel.
+      The cache blocks are stacked in a specific dimension of the cache tensors, which is determined by the implementation of the cache.
+      --> The cache block dimension is the same for all cache tensors in the same cache.
+      --> Every cache "sees" the cache of all sequences, e.g., cache blocks, in the batch, and the cache update is done for all sequences in the batch at once.
+      --> The sequence logic should be handled outside the cache, e.g., by maintaining a mapping from sequence idx to cache block idx, and updating this mapping when sequences are finished and new sequences are added.
+      --> The block_idx maps from to the respective cache for a sequence in the batch.
+
+
+    Some design considerata:
+    - We want to have the tensors explicitly defined in the underlying cache implementation.
+    - We (probably) prefer individual cache tensors per layer, instead of a monolithic cache tensor for all layers, for better modularity and flexibility.
+    - The cache can be allocated from outside the module: Then the cache is `initialized` with the pointers to these tensor,
+      or the cache can be allocated internally by the module itself (main use case for testing).
+      --> We say we "initialize" the cache tensors when are allocated from outside and passed into the cache, and we "allocate" when the cache tensors are allocated from inside the cache.
+    """
+
     @property
-    @abstractmethod
-    def is_cache_allocated(self) -> bool:
+    def cache_state(self) -> CacheState:
         """
-        Returns whether the cache has been allocated.
+        Returns the cache state, which contains meta information about the cache such as cache_lens or cache_idxs for swa cache.
+        The cache state is typically identical across layers, and can be used to amortize cache state updates across layers, and to move the cache state update calculation out of the critical path of the forward pass of the layer.
+        """
+        return self._cache_state
+
+    @cache_state.setter
+    def cache_state(self, cache_state: CacheState) -> None:
+        """
+        Sets the cache state, which contains meta information about the cache such as cache_lens or cache_idxs for swa cache.
+        The cache state is typically identical across layers, and can be used to amortize cache state updates across layers, and to move the cache state update calculation out of the critical path of the forward pass of the layer.
+        """
+        self._cache_state = cache_state
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """
+        Returns the dtype of the cache tensors.
+        """
+        return (
+            getattr(self, self.tensor_names()[0]).dtype
+            if self.is_cache_allocated_or_initialized
+            else None
+        )
+
+    @property
+    def device(self) -> torch.device:
+        """
+        Returns the device of the cache tensors.
+        """
+        return (
+            getattr(self, self.tensor_names()[0]).device
+            if self.is_cache_allocated_or_initialized
+            else None
+        )
+
+    @classmethod
+    @abstractmethod
+    def tensor_names(cls) -> list[str]:
+        """
+        Returns the names of the cache tensors. The order of the tensor names should be consistent with the order of the cache tensors in the cache methods (e.g. the tensors returned by the `load_cache_` or received by the `update_cache` and `initialize_cache` method).
         """
         pass
+
+    @abstractmethod
+    def tensor_shapes(cls) -> dict[str, tuple[int, ...]]:
+        """
+        Returns the shapes of the cache tensors, excluding the cache block dimension. The keys of the dictionary should be the tensor names returned by the `tensor_names` method.
+        """
+        pass
+
+    @property
+    def is_cache_allocated_or_initialized(self) -> bool:
+        """
+        Returns whether the cache has been allocated or initialized from outside, i.e. the cache tensors are ready to be used for inference.
+        """
+        return all(
+            getattr(self, tensor_name) is not None
+            and getattr(self, tensor_name).numel() > 0
+            for tensor_name in self.tensor_names()
+        )
 
     @abstractmethod
     def reset(self, *args, **kwargs) -> None:
         """
         Resets the cache to its initial state. The arguments can be used to specify how to reset the cache.
         For example, in the mLSTM cell, we need to reset the cell state cache, the normalizer state cache, and the max state cache.
+        """
+        pass
+
+    @abstractmethod
+    def initialize_cache(self, *args, **kwargs) -> None:
+        """
+        Initializes the cache with the given arguments. The arguments should contain the cache tensors with the names and shapes specified by the `tensor_names` and `tensor_shapes` methods.
         """
         pass
 
