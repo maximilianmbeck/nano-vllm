@@ -74,7 +74,7 @@ class Cache(ABC, Generic[TCacheState]):
         """
         return (
             getattr(self, self.tensor_names()[0]).dtype
-            if self.is_cache_allocated_or_initialized
+            if self.is_cache_allocated
             else None
         )
 
@@ -85,7 +85,7 @@ class Cache(ABC, Generic[TCacheState]):
         """
         return (
             getattr(self, self.tensor_names()[0]).device
-            if self.is_cache_allocated_or_initialized
+            if self.is_cache_allocated
             else None
         )
 
@@ -105,7 +105,7 @@ class Cache(ABC, Generic[TCacheState]):
         pass
 
     @property
-    def is_cache_allocated_or_initialized(self) -> bool:
+    def is_cache_allocated(self) -> bool:
         """
         Returns whether the cache has been allocated or initialized from outside, i.e. the cache tensors are ready to be used for inference.
         """

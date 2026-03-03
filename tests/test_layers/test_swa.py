@@ -46,9 +46,7 @@ def test_swa_cache_update(
         device=device,
     )
     LOGGER.info(
-        "Cache allocated with shape:",
-        swa.cache._k_cache.shape,
-        swa.cache._v_cache.shape,
+        f"Cache allocated with shape: k_cache: {swa.cache.k_cache.shape}, v_cache: {swa.cache.v_cache.shape}"
     )
 
     q_shape = (config.num_heads_q, config.head_size)
@@ -73,7 +71,7 @@ def test_swa_cache_update(
     LOGGER.info(f"seqlens for forward pass (1): {seqlens}")
     LOGGER.info(f"Positions for forward pass (1): {positions}")
     LOGGER.info(
-        "Input shapes for forward pass (1) - q:", q.shape, "k:", k.shape, "v:", v.shape
+        f"Input shapes for forward pass (1) - q: {q.shape}, k: {k.shape}, v: {v.shape}"
     )
     LOGGER.info("------ Starting forward pass (1) -----")
     swa_inputs_1 = batch_1.as_swa_inputs()
@@ -86,28 +84,28 @@ def test_swa_cache_update(
         **swa_inputs_1,
     )
     LOGGER.info("------ Forward pass (1) completed ------")
-    LOGGER.info("SWA output shape:", output.shape)
+    LOGGER.info(f"SWA output shape: {output.shape}")
     # LOGGER.info("Cache keys after forward pass:", swa.cache._k_cache)
     # LOGGER.info("Cache values after forward pass:", swa.cache._v_cache)
-    LOGGER.info(f"Cache positions after forward pass: {swa.cache._cache_positions}")
-    LOGGER.info(f"Cache indices after forward pass: {swa.cache.cache_idx}")
-    LOGGER.info(f"Cache len after forward pass: {swa.cache.cache_len}")
+    LOGGER.info(f"Cache positions after forward pass: {swa.cache.cache_positions}")
+    LOGGER.info(f"Cache indices after forward pass: {swa.cache.cache_state.cache_idx}")
+    LOGGER.info(f"Cache len after forward pass: {swa.cache.cache_state.cache_len}")
 
     assert output.shape == (total_toks, config.num_heads_q, config.head_size)
     assert (
-        swa.cache._cache_positions
+        swa.cache.cache_positions
         == torch.tensor(
             [
-                [0, 1, 2, 3, 4, 0, 0, 0, 0, 0],
+                [0, 1, 2, 3, 4, -1, -1, -1, -1, -1],
                 [0, 1, 4, 5, 6, 7, 8, 9, 10, 11],
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
             ],
             device=device,
         )
     ).all()
-    assert (swa.cache.cache_idx == torch.tensor([5, 2, 1, 0])).all()
-    assert (swa.cache.cache_len == torch.tensor([5, 12, 1, 0])).all()
+    assert (swa.cache.cache_state.cache_idx == torch.tensor([5, 2, 1, 0])).all()
+    assert (swa.cache.cache_state.cache_len == torch.tensor([5, 12, 1, 0])).all()
 
     # 2nd forward pass: prefill with prefix
     seqlens_2 = [3, 4, 1]  # new sequence lengths for the next batch of 3 sequences
@@ -123,12 +121,7 @@ def test_swa_cache_update(
     LOGGER.info(f"seqlens for forward pass (2): {seqlens_2}")
     LOGGER.info(f"Positions for forward pass (2): {positions_2}")
     LOGGER.info(
-        "Input shapes for forward pass (2) - q:",
-        q_2.shape,
-        "k:",
-        k_2.shape,
-        "v:",
-        v_2.shape,
+        f"Input shapes for forward pass (2) - q: {q_2.shape}, k: {k_2.shape}, v: {v_2.shape}"
     )
     LOGGER.info("------ Starting forward pass (2) -----")
     swa_inputs_2 = batch_2.as_swa_inputs()
@@ -142,25 +135,27 @@ def test_swa_cache_update(
     )
     LOGGER.info("------ Forward pass (2) completed ------")
     LOGGER.info(f"SWA output shape (2): {output_2.shape}")
-    LOGGER.info(f"Cache positions after forward pass (2): {swa.cache._cache_positions}")
-    LOGGER.info(f"Cache indices after forward pass (2): {swa.cache.cache_idx}")
-    LOGGER.info(f"Cache len after forward pass (2): {swa.cache.cache_len}")
+    LOGGER.info(f"Cache positions after forward pass (2): {swa.cache.cache_positions}")
+    LOGGER.info(
+        f"Cache indices after forward pass (2): {swa.cache.cache_state.cache_idx}"
+    )
+    LOGGER.info(f"Cache len after forward pass (2): {swa.cache.cache_state.cache_len}")
 
     assert output_2.shape == (total_toks_2, config.num_heads_q, config.head_size)
     assert (
-        swa.cache._cache_positions
+        swa.cache.cache_positions
         == torch.tensor(
             [
-                [0, 1, 2, 3, 4, 5, 6, 7, 0, 0],
+                [0, 1, 2, 3, 4, 5, 6, 7, -1, -1],
                 [0, 1, 12, 13, 14, 15, 8, 9, 10, 11],
-                [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, -1, -1, -1, -1, -1, -1, -1, -1],
+                [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
             ],
             device=device,
         )
     ).all()
-    assert (swa.cache.cache_idx == torch.tensor([8, 6, 2, 0])).all()
-    assert (swa.cache.cache_len == torch.tensor([8, 16, 2, 0])).all()
+    assert (swa.cache.cache_state.cache_idx == torch.tensor([8, 6, 2, 0])).all()
+    assert (swa.cache.cache_state.cache_len == torch.tensor([8, 16, 2, 0])).all()
 
 
 def test_swa_sink_mask_flex_attn(test_session_folder):
@@ -339,10 +334,10 @@ def test_swa_sink_single_prefill_match_to_multi_prefill_with_prefix(
     LOGGER.info(f"Output chunk 2 shape: {output_chunk_2.shape}")
 
     LOGGER.info(
-        f"Cache positions after full batch forward: {swa_baseline.cache._cache_positions}"
+        f"Cache positions after full batch forward: {swa_baseline.cache.cache_positions}"
     )
     LOGGER.info(
-        f"Cache positions after chunked forward: {swa_chunked.cache._cache_positions}"
+        f"Cache positions after chunked forward: {swa_chunked.cache.cache_positions}"
     )
 
     # Compare the outputs

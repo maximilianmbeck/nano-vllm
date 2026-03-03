@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from torch import nn
@@ -7,7 +7,7 @@ from torch.nn.attention.flex_attention import (
     flex_attention,
 )
 
-from nanovllm.layers.interface import Cache
+from nanovllm.layers.interface import Cache, CacheState
 from nanovllm.layers.linear import divide
 from nanovllm.layers.utils import batch_to_seqs, seqs_to_batch
 
@@ -44,9 +44,10 @@ class SWAConfig:
 
 
 def _calculate_next_cache_index(
-    cache_idx: int, num_new_toks: int, total_cache_size: int, num_sink_tokens: int
+    cache_idx: int, num_new_toks: int, window_size: int, num_sink_tokens: int
 ) -> int:
     # Calculate the next cache index using a circular buffer approach
+    total_cache_size = window_size + num_sink_tokens
     next_cache_idx = cache_idx + num_new_toks
     if next_cache_idx >= total_cache_size:
         next_cache_idx = (next_cache_idx % total_cache_size) + num_sink_tokens
@@ -55,9 +56,10 @@ def _calculate_next_cache_index(
 
 # TODO: add lru cache maybe
 def _get_cache_indices(
-    cache_idx: int, num_new_toks: int, total_cache_size: int, num_sink_tokens: int
+    cache_idx: int, num_new_toks: int, window_size: int, num_sink_tokens: int
 ) -> torch.Tensor:
     # Get the cache indices for the new tokens being added to the cache
+    total_cache_size = window_size + num_sink_tokens
     indices = torch.arange(cache_idx, cache_idx + num_new_toks)
     indices = torch.where(
         indices >= total_cache_size,
@@ -67,28 +69,139 @@ def _get_cache_indices(
     return indices
 
 
-class SWACache(Cache):
+@dataclass
+class SWACacheState(CacheState):
+    num_sink_tokens: int
+    window_size: int
+    # cache_len will track the total number of tokens (or the sequence length) processed so far,
+    # which is needed to determine the correct positions for new key and value tensors in the cache.
+    cache_len: torch.Tensor = field(
+        default_factory=lambda: torch.tensor([], dtype=torch.int64, device="cpu")
+    )  # shape: (num_cache_blocks,)
+    # cache_idx will point to the next position in the cache where new key and value tensors should be written.
+    cache_idx: torch.Tensor = field(
+        default_factory=lambda: torch.tensor([], dtype=torch.int64, device="cpu")
+    )  # shape: (num_cache_blocks,)
+
+    def initialize(self, num_cache_blocks: int) -> None:
+        self.cache_len = torch.zeros(
+            (num_cache_blocks,), dtype=torch.int64, device="cpu"
+        )
+        self.cache_idx = torch.zeros(
+            (num_cache_blocks,), dtype=torch.int64, device="cpu"
+        )
+
+    def reset(self, cache_block_idx: int | None = None) -> None:
+        if cache_block_idx is not None:
+            self.cache_len[cache_block_idx] = 0
+            self.cache_idx[cache_block_idx] = 0
+        else:
+            self.cache_len.zero_()
+            self.cache_idx.zero_()
+
+
+def update_swa_cache_state(
+    state: SWACacheState,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    cache_block_table: torch.Tensor,
+) -> tuple[SWACacheState, tuple[list[torch.Tensor], list[torch.Tensor]]]:
+
+    bsz = cu_seqlens_q.shape[0] - 1
+
+    cache_len_new = state.cache_len.clone()
+    cache_idx_new = state.cache_idx.clone()
+
+    cache_indices_list = []
+    seq_indices_list = []
+
+    for seq_idx in range(bsz):
+        seq_start_q = cu_seqlens_q[seq_idx].item()
+        seq_end_q = cu_seqlens_q[seq_idx + 1].item()
+        seqlen_q = seq_end_q - seq_start_q
+        assert seqlen_q > 0, (
+            f"Sequence length for sequence index {seq_idx} is zero. Please check the cu_seqlens_q tensor."
+        )
+
+        cache_block_idx = cache_block_table[seq_idx].item()
+
+        cache_sink_indices = torch.tensor([], dtype=torch.int64)
+        cache_window_indices = torch.tensor([], dtype=torch.int64)
+        seq_sink_indices = torch.tensor([], dtype=torch.int64)
+        seq_window_indices = torch.tensor([], dtype=torch.int64)
+
+        # 1) Index calculation for cache update
+        # Fill sinks first if there are any unfilled sink tokens in the cache for the current cache block slot
+        num_sinks_unfilled = max(
+            0,
+            state.num_sink_tokens - state.cache_len[cache_block_idx].item(),
+        )
+        if num_sinks_unfilled > 0:
+            num_new_sinks = min(num_sinks_unfilled, seqlen_q)
+            cache_sink_indices = torch.arange(
+                state.num_sink_tokens - num_sinks_unfilled,
+                state.num_sink_tokens - num_sinks_unfilled + num_new_sinks,
+            )
+            seq_sink_indices = torch.arange(seq_start_q, seq_start_q + num_new_sinks)
+
+            cache_len_new[cache_block_idx] += num_new_sinks
+            seq_start_q += num_new_sinks
+            seqlen_q -= num_new_sinks
+            cache_idx_new[cache_block_idx] = _calculate_next_cache_index(
+                cache_idx=cache_idx_new[cache_block_idx],
+                num_new_toks=num_new_sinks,
+                window_size=state.window_size,
+                num_sink_tokens=state.num_sink_tokens,
+            )
+
+        # If there are still new tokens to be cached after filling the sinks, we fill the sliding window part of the cache.
+        if seqlen_q > 0:
+            num_new_toks = min(seqlen_q, state.window_size)
+
+            # Get the key value indices for the cache update
+            seq_start_q_sel = max(seq_end_q - state.window_size, seq_start_q)
+
+            cache_window_indices = _get_cache_indices(
+                cache_idx=cache_idx_new[cache_block_idx],
+                num_new_toks=num_new_toks,
+                window_size=state.window_size,
+                num_sink_tokens=state.num_sink_tokens,
+            )
+            seq_window_indices = torch.arange(seq_start_q_sel, seq_end_q)
+
+            cache_idx_new[cache_block_idx] = _calculate_next_cache_index(
+                cache_idx=cache_idx_new[cache_block_idx],
+                num_new_toks=num_new_toks,
+                window_size=state.window_size,
+                num_sink_tokens=state.num_sink_tokens,
+            )
+            # Note: cache_len denotes the "virtual" cache length that we have filled so far.
+            # For the sliding window part of the cache, we can have "virtual" cache length that exceeds the physical cache size (i.e. total_cache_size), since we will overwrite the same cache slots in a circular manner. The important thing is that we keep track of how many tokens we have cached in total (including those that have been overwritten), so that we know the correct positions for the new key and value tensors in the cache.
+            cache_len_new[cache_block_idx] += seqlen_q
+
+        # 2) Cache update / copy indices
+        cache_indices = torch.cat([cache_sink_indices, cache_window_indices])
+        seq_indices = torch.cat([seq_sink_indices, seq_window_indices])
+        cache_indices_list.append(cache_indices)
+        seq_indices_list.append(seq_indices)
+
+    return SWACacheState(
+        num_sink_tokens=state.num_sink_tokens,
+        window_size=state.window_size,
+        cache_len=cache_len_new,
+        cache_idx=cache_idx_new,
+    ), (cache_indices_list, seq_indices_list)
+
+
+class SWACache(Cache[SWACacheState]):
     def __init__(
         self,
         num_heads_kv: int,
         head_size: int,
         window_size: int,
         num_sink_tokens: int,
-        k_cache: (
-            torch.Tensor | None
-        ) = None,  # shape: (num_cache_blocks, total_cache_size, num_heads_kv, head_size)
-        v_cache: (
-            torch.Tensor | None
-        ) = None,  # shape: (num_cache_blocks, total_cache_size, num_heads_kv, head_size)
-        cache_positions: (
-            torch.Tensor | None
-        ) = None,  # shape: (num_cache_blocks, total_cache_size)
-        dtype: torch.dtype | None = None,
-        device: torch.device | None = None,
         num_cache_blocks: int | None = None,
     ) -> None:
-        self.dtype = dtype
-        self.device = device
 
         self.num_heads_kv = num_heads_kv
         self.head_size = head_size
@@ -100,149 +213,80 @@ class SWACache(Cache):
         # The total cache size
         self.total_cache_size = window_size + num_sink_tokens
 
+        self._cache_state = SWACacheState(
+            num_sink_tokens=num_sink_tokens, window_size=window_size
+        )
+
         # shape: (num_cache_blocks, total_cache_size, num_heads_kv, head_size)
-        self._k_cache = torch.tensor([])
+        self.k_cache = torch.tensor([])
         # shape: (num_cache_blocks, total_cache_size, num_heads_kv, head_size)
-        self._v_cache = torch.tensor([])
+        self.v_cache = torch.tensor([])
         # Cache positions will store the original sequence positions of the cached key and value tensors.
         # This is necessary to correctly apply the sliding window mechanism during causal attention computation.
         # shape: (num_cache_blocks, total_cache_size)
-        self._cache_positions = torch.tensor([])
+        self.cache_positions = torch.tensor([])
 
-        # cache_len will track the total number of tokens (or the sequence length) processed so far,
-        # which is needed to determine the correct positions for new key and value tensors in the cache.
-        self.cache_len = torch.tensor([])  # shape: (num_cache_blocks,)
+    @classmethod
+    def tensor_names(cls) -> list[str]:
+        return ["k_cache", "v_cache", "cache_positions"]
 
-        # cache_idx will point to the next position in the cache where new key and value tensors should be written.
-        self.cache_idx = torch.tensor([])  # shape: (num_cache_blocks,)
-
-        if k_cache is not None and v_cache is not None and cache_positions is not None:
-            assert k_cache.shape[1:] == (
-                window_size + num_sink_tokens,
-                num_heads_kv,
-                head_size,
-            ), (
-                f"K cache shape must be {(window_size + num_sink_tokens, num_heads_kv, head_size)}, but got {k_cache.shape}"
-            )
-            assert v_cache.shape[1:] == (
-                window_size + num_sink_tokens,
-                num_heads_kv,
-                head_size,
-            ), (
-                f"V cache shape must be {(window_size + num_sink_tokens, num_heads_kv, head_size)}, but got {v_cache.shape}"
-            )
-            self.dtype = k_cache.dtype
-            self.device = k_cache.device
-            self._k_cache = k_cache
-            self._v_cache = v_cache
-            # TODO check what can be left on cpu and what needs to be on gpu
-            self._cache_positions = cache_positions
-            self.num_cache_blocks = k_cache.shape[0]
-            self.cache_len = torch.zeros(
-                (self.num_cache_blocks,), dtype=torch.int64, device="cpu"
-            )
-            self.cache_idx = torch.zeros(
-                (self.num_cache_blocks,), dtype=torch.int64, device="cpu"
-            )
-
-    @property
-    def is_cache_allocated(self) -> bool:
-        return (
-            self._k_cache.numel() > 0
-            and self._v_cache.numel() > 0
-            and self._cache_positions.numel() > 0
-        )
+    def tensor_shapes(self):
+        return {
+            "k_cache": (self.total_cache_size, self.num_heads_kv, self.head_size),
+            "v_cache": (self.total_cache_size, self.num_heads_kv, self.head_size),
+            "cache_positions": (self.total_cache_size,),
+        }
 
     def reset(self, cache_block_idx: int | None = None) -> None:
         """Reset the cache. If cache_block_idx is provided, only reset the specified cache block index."""
-        if cache_block_idx is not None:
-            self.cache_len[cache_block_idx] = 0
-            self.cache_idx[cache_block_idx] = 0
-        else:
-            self.cache_len.zero_()
-            self.cache_idx.zero_()
+        self._cache_state.reset(cache_block_idx)
 
     def allocate_cache(
         self,
         num_cache_blocks: int,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> None:
+    ) -> dict[str, torch.Tensor]:
         if dtype is None:
             dtype = self.dtype if self.dtype is not None else torch.bfloat16
 
         self.num_cache_blocks = num_cache_blocks
-        self.dtype = dtype
-        self.device = device
-        k_cache = torch.empty(
+
+        self.k_cache = torch.empty(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
                 self.num_heads_kv,
                 self.head_size,
             ),
-            dtype=self.dtype,
-            device=self.device,
+            dtype=dtype,
+            device=device,
         )
-        v_cache = torch.empty(
+        self.v_cache = torch.empty(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
                 self.num_heads_kv,
                 self.head_size,
             ),
-            dtype=self.dtype,
-            device=self.device,
+            dtype=dtype,
+            device=device,
         )
-        cache_positions = torch.full(
+        self.cache_positions = torch.full(
             (
                 self.num_cache_blocks,
                 self.total_cache_size,
             ),
             fill_value=-1,
             dtype=torch.int64,
-            device=self.device,
+            device=device,
         )
-        self.cache_len = torch.zeros(
-            (self.num_cache_blocks,), dtype=torch.int64, device="cpu"
-        )
-        self.cache_idx = torch.zeros(
-            (self.num_cache_blocks,), dtype=torch.int64, device="cpu"
-        )
-        self._k_cache = k_cache
-        self._v_cache = v_cache
-        self._cache_positions = cache_positions
-        self.reset()
+        self._cache_state.initialize(num_cache_blocks=self.num_cache_blocks)
 
-    def get_num_sinks_unfilled(self, cache_block_slot: int) -> int:
-        """Get the number of sink tokens that are currently filled in the cache for a given cache block slot."""
-        return max(0, self.num_sink_tokens - self.cache_len[cache_block_slot].item())
-
-    def _calculate_next_cache_index(
-        self, cache_block_slot: int, num_new_toks: int
-    ) -> int:
-        next_cache_idx = _calculate_next_cache_index(
-            cache_idx=self.cache_idx[cache_block_slot].item(),
-            num_new_toks=num_new_toks,
-            total_cache_size=self.total_cache_size,
-            num_sink_tokens=self.num_sink_tokens,
-        )
-        return next_cache_idx
-
-    def _get_cache_window_indices(
-        self, cache_block_slot: int, num_new_toks: int
-    ) -> torch.Tensor:
-        # TODO: We can optimize this by precomputing the cache indices for each possible number of new tokens (up to window_size)
-        # and just indexing into that precomputed tensor, instead of computing the cache indices on the fly every time.
-        assert num_new_toks <= (self.window_size), (
-            f"Number of new tokens ({num_new_toks}) cannot exceed the window size ({self.window_size})."
-        )
-        return _get_cache_indices(
-            cache_idx=self.cache_idx[cache_block_slot].item(),
-            num_new_toks=num_new_toks,
-            total_cache_size=self.total_cache_size,
-            num_sink_tokens=self.num_sink_tokens,
-        )
+        return {
+            cache_tensor_name: getattr(self, cache_tensor_name)
+            for cache_tensor_name in self.tensor_names()
+        }
 
     def load_cache_(
         self,
@@ -279,6 +323,7 @@ class SWACache(Cache):
             # In this case, the i-th sequence in the batch corresponds to the i-th cache block in the SWA cache.
             cache_block_table = torch.arange(len(cu_seqlens_q) - 1, device=key.device)
 
+        # TODO@max write a triton kernel for this
         for seq_idx in range(len(cu_seqlens_q) - 1):
             seq_start_q = cu_seqlens_q[seq_idx].item()
             seq_end_q = cu_seqlens_q[seq_idx + 1].item()
@@ -297,13 +342,13 @@ class SWACache(Cache):
             num_cached_tokens = min(seqlen_k - seqlen_q, self.total_cache_size)
             if num_cached_tokens > 0:
                 key[seq_idx, seqlen_q : seqlen_q + num_cached_tokens, :, :] = (
-                    self._k_cache[cache_block_idx, :num_cached_tokens]
+                    self.k_cache[cache_block_idx, :num_cached_tokens]
                 )
                 value[seq_idx, seqlen_q : seqlen_q + num_cached_tokens, :, :] = (
-                    self._v_cache[cache_block_idx, :num_cached_tokens]
+                    self.v_cache[cache_block_idx, :num_cached_tokens]
                 )
                 positions[seq_idx, seqlen_q : seqlen_q + num_cached_tokens] = (
-                    self._cache_positions[cache_block_idx, :num_cached_tokens]
+                    self.cache_positions[cache_block_idx, :num_cached_tokens]
                 )
 
         return key, value, positions
@@ -314,7 +359,10 @@ class SWACache(Cache):
         value: torch.Tensor,
         positions: torch.Tensor,
         cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
         cache_block_table: torch.Tensor | None = None,
+        cache_idx_mapping: list[torch.Tensor] | None = None,
+        seq_idx_mapping: list[torch.Tensor] | None = None,
     ) -> None:
         """
         We update the cache with the "flattened" keys and values, which are of shape (N, num_heads_kv, head_size),
@@ -325,7 +373,10 @@ class SWACache(Cache):
             value: (N, num_heads_kv, head_size) tensor of value vectors for
             positions: (N,) tensor of position indices for each token in each sequence
             cu_seqlens_q: (num_seqs + 1,) tensor of cumulative sequence lengths for the queries in the batch, used to organize the keys and values into sequences.
+            cu_seqlens_k: (num_seqs + 1,) tensor of cumulative sequence lengths for the keys in the batch, used to organize the keys and values into sequences.
             cache_block_table: (num_seqs,) tensor of cache block indices for each sequence in the batch.
+            cache_idx_mapping: list of length num_seqs, where each element is a 1D tensor of target cache indices in the SWA cache for the cache update.
+            seq_idx_mapping: list of length num_seqs, where each element is a 1D tensor of source sequence indices in the input key and value tensors for the cache update.
         """
 
         if not self.is_cache_allocated:
@@ -348,73 +399,38 @@ class SWACache(Cache):
         )
 
         if cache_block_table is None:
-            cache_block_table = torch.arange(len(cu_seqlens_q) - 1, device=key.device)
+            # If no cache block table is provided, we assume a direct mapping between sequence indices and cache blocks.
+            cache_block_table = torch.arange(bsz, device=key.device)
+            # We are in testing mode, do state update in forward pass:
+            self._cache_state, (cache_idx_mapping, seq_idx_mapping) = (
+                update_swa_cache_state(
+                    state=self._cache_state,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    cache_block_table=cache_block_table,
+                )
+            )
         else:
             assert len(cache_block_table) == bsz, (
                 f"Length of cache_block_table must be equal to batch size ({bsz}), but got {len(cache_block_table)}"
             )
-
-        for seq_idx in range(bsz):
-            seq_start_q = cu_seqlens_q[seq_idx].item()
-            seq_end_q = cu_seqlens_q[seq_idx + 1].item()
-            seqlen_q = seq_end_q - seq_start_q
-            assert seqlen_q > 0, (
-                f"Sequence length for sequence index {seq_idx} is zero. Please check the cu_seqlens_q tensor."
+            assert cache_idx_mapping is not None and seq_idx_mapping is not None, (
+                "cache_idx_mapping and seq_idx_mapping must be provided when cache_block_table is provided."
+            )
+            assert len(cache_idx_mapping) == bsz and len(seq_idx_mapping) == bsz, (
+                f"Length of cache_idx_mapping and seq_idx_mapping must be equal to batch size ({bsz}), but got {len(cache_idx_mapping)} and {len(seq_idx_mapping)}"
             )
 
-            cache_block_idx = cache_block_table[seq_idx].item()
+        # TODO@max write a triton kernel for this
+        for seq_idx in range(bsz):
+            cache_block_idx = cache_block_table[seq_idx]
 
-            cache_sink_indices = torch.tensor([], dtype=torch.int64)
-            cache_window_indices = torch.tensor([], dtype=torch.int64)
-            seq_sink_indices = torch.tensor([], dtype=torch.int64)
-            seq_window_indices = torch.tensor([], dtype=torch.int64)
-
-            # 1) Index calculation for cache update
-            # TODO: Later we move index calculation out of the forward pass
-            # Fill sinks first if there are any unfilled sink tokens in the cache for the current cache block slot
-            num_sinks_unfilled = self.get_num_sinks_unfilled(cache_block_idx)
-            if num_sinks_unfilled > 0:
-                num_new_sinks = min(num_sinks_unfilled, seqlen_q)
-                cache_sink_indices = torch.arange(
-                    self.num_sink_tokens - num_sinks_unfilled,
-                    self.num_sink_tokens - num_sinks_unfilled + num_new_sinks,
-                )
-                seq_sink_indices = torch.arange(
-                    seq_start_q, seq_start_q + num_new_sinks
-                )
-
-                self.cache_len[cache_block_idx] += num_new_sinks
-                seq_start_q += num_new_sinks
-                seqlen_q -= num_new_sinks
-                self.cache_idx[cache_block_idx] = self._calculate_next_cache_index(
-                    cache_block_slot=cache_block_idx, num_new_toks=num_new_sinks
-                )
-
-            # If there are still new tokens to be cached after filling the sinks, we fill the sliding window part of the cache.
-            if seqlen_q > 0:
-                num_new_toks = min(seqlen_q, self.window_size)
-
-                # Get the key value indices for the cache update
-                seq_start_q_sel = max(seq_end_q - self.window_size, seq_start_q)
-
-                cache_window_indices = self._get_cache_window_indices(
-                    cache_block_slot=cache_block_idx, num_new_toks=num_new_toks
-                )
-                seq_window_indices = torch.arange(seq_start_q_sel, seq_end_q)
-
-                self.cache_idx[cache_block_idx] = self._calculate_next_cache_index(
-                    cache_block_slot=cache_block_idx, num_new_toks=num_new_toks
-                )
-                # Note: cache_len denotes the "virtual" cache length that we have filled so far.
-                # For the sliding window part of the cache, we can have "virtual" cache length that exceeds the physical cache size (i.e. total_cache_size), since we will overwrite the same cache slots in a circular manner. The important thing is that we keep track of how many tokens we have cached in total (including those that have been overwritten), so that we know the correct positions for the new key and value tensors in the cache.
-                self.cache_len[cache_block_idx] += seqlen_q
-
-            # 2) Cache update
-            cache_indices = torch.cat([cache_sink_indices, cache_window_indices])
-            seq_indices = torch.cat([seq_sink_indices, seq_window_indices])
-            self._k_cache[cache_block_idx, cache_indices] = key[seq_indices]
-            self._v_cache[cache_block_idx, cache_indices] = value[seq_indices]
-            self._cache_positions[cache_block_idx, cache_indices] = positions[
+            # Cache update
+            cache_indices = cache_idx_mapping[seq_idx]
+            seq_indices = seq_idx_mapping[seq_idx]
+            self.k_cache[cache_block_idx, cache_indices] = key[seq_indices]
+            self.v_cache[cache_block_idx, cache_indices] = value[seq_indices]
+            self.cache_positions[cache_block_idx, cache_indices] = positions[
                 seq_indices
             ]
 
@@ -615,6 +631,7 @@ class SWA(nn.Module):
             value=value,
             positions=positions,
             cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
             cache_block_table=cache_block_table,
         )
         # (num_seqs, seqlen_q, num_heads_q_local, head_size) -> (num_seqs, num_heads_q_local, seqlen_q, head_size)

@@ -88,12 +88,6 @@ class mLSTMCache(Cache[mLSTMCacheState]):
         head_size_qk: int,
         head_size_v: int,
         state_dtype: torch.dtype | None = torch.float32,
-        c_cache: torch.Tensor
-        | None = None,  # shape: (num_memory_state_slots, num_heads, head_size_qk, head_size_v)
-        n_cache: torch.Tensor
-        | None = None,  # shape: (num_memory_state_slots, num_heads, head_size_qk)
-        m_cache: torch.Tensor
-        | None = None,  # shape: (num_memory_state_slots, num_heads, 1)
         num_cache_blocks: int | None = None,
     ) -> None:
 
@@ -106,20 +100,13 @@ class mLSTMCache(Cache[mLSTMCacheState]):
 
         self._cache_state = mLSTMCacheState()
 
-        if c_cache is not None and n_cache is not None and m_cache is not None:
-            assert c_cache.shape[1:] == (num_heads, head_size_qk, head_size_v)
-            assert n_cache.shape[1:] == (num_heads, head_size_qk)
-            assert m_cache.shape[1:] == (num_heads, 1)
-
-            self.c_cache = c_cache
-            self.n_cache = n_cache
-            self.m_cache = m_cache
-
-            self.num_cache_blocks = c_cache.shape[0]
-            assert n_cache.shape[0] == self.num_cache_blocks
-            assert m_cache.shape[0] == self.num_cache_blocks
-
-            self._cache_state.initialize(num_cache_blocks=self.num_cache_blocks)
+        self.c_cache = torch.tensor(
+            []
+        )  # shape: (num_memory_state_slots, num_heads, head_size_qk, head_size_v)
+        self.n_cache = torch.tensor(
+            []
+        )  # shape: (num_memory_state_slots, num_heads, head_size_qk)
+        self.m_cache = torch.tensor([])  # shape: (num_memory_state_slots, num_heads, 1)
 
     @classmethod
     def tensor_names(cls) -> list[str]:
@@ -143,15 +130,6 @@ class mLSTMCache(Cache[mLSTMCacheState]):
             self.n_cache.zero_()
             self.m_cache.zero_()
         self._cache_state.reset(cache_block_idx)
-
-    # def initialize_cache(
-    #     self, c_cache: torch.Tensor, n_cache: torch.Tensor, m_cache: torch.Tensor
-    # ) -> None:
-    #     self.c_cache = c_cache
-    #     self.n_cache = n_cache
-    #     self.m_cache = m_cache
-    #     self._cache_state.initialize(num_cache_blocks=c_cache.shape[0])
-    #     self.num_cache_blocks = c_cache.shape[0]
 
     def allocate_cache(
         self,
@@ -206,7 +184,7 @@ class mLSTMCache(Cache[mLSTMCacheState]):
             m_state: (num_seqs, num_heads, 1)
         """
 
-        if not self.is_cache_allocated_or_initialized:
+        if not self.is_cache_allocated:
             raise ValueError("Cache is not allocated.")
 
         if cache_block_table is None:
@@ -241,7 +219,7 @@ class mLSTMCache(Cache[mLSTMCacheState]):
             cache_block_table: table of cache blocks for each sequence in the batch. If None, we assume direct mapping from sequence index to cache block index.
             cache_state_new: new cache state to be set after updating the cache.
         """
-        if not self.is_cache_allocated_or_initialized:
+        if not self.is_cache_allocated:
             raise ValueError("Cache is not allocated.")
 
         if cache_block_table is None:
