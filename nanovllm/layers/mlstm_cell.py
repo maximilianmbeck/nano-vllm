@@ -81,7 +81,7 @@ def update_mlstm_cache_state(
     return mLSTMCacheState(cache_len=cache_len_new)
 
 
-class mLSTMCache(Cache):
+class mLSTMCache(Cache[mLSTMCacheState]):
     def __init__(
         self,
         num_heads: int,
@@ -104,7 +104,7 @@ class mLSTMCache(Cache):
 
         self.num_cache_blocks = num_cache_blocks
 
-        self._cache_state: mLSTMCacheState = mLSTMCacheState()
+        self._cache_state = mLSTMCacheState()
 
         if c_cache is not None and n_cache is not None and m_cache is not None:
             assert c_cache.shape[1:] == (num_heads, head_size_qk, head_size_v)

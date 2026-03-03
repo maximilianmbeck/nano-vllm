@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
-from typing import Protocol, runtime_checkable
+from typing import Generic, Protocol, TypeVar, runtime_checkable
 
 import torch
 from torch import nn
 
 
+@runtime_checkable
 class CacheState(Protocol):
     """
     Protocol for the cache state, which contains meta information about the cache such as cache_lens or cache_idxs for swa cache.
@@ -14,7 +15,10 @@ class CacheState(Protocol):
     pass
 
 
-class Cache(ABC):
+TCacheState = TypeVar("TCacheState", bound=CacheState)
+
+
+class Cache(ABC, Generic[TCacheState]):
     """Abstract base class for cache used in sequence mix layers.
 
     It assumes:
@@ -46,7 +50,7 @@ class Cache(ABC):
     """
 
     @property
-    def cache_state(self) -> CacheState:
+    def cache_state(self) -> TCacheState:
         """
         Returns the cache state, which contains meta information about the cache such as cache_lens or cache_idxs for swa cache.
         The cache state is typically identical across layers, and can be used to amortize cache state updates across layers, and to move the cache state update calculation out of the critical path of the forward pass of the layer.
@@ -54,7 +58,7 @@ class Cache(ABC):
         return self._cache_state
 
     @cache_state.setter
-    def cache_state(self, cache_state: CacheState) -> None:
+    def cache_state(self, cache_state: TCacheState) -> None:
         """
         Sets the cache state, which contains meta information about the cache such as cache_lens or cache_idxs for swa cache.
         The cache state is typically identical across layers, and can be used to amortize cache state updates across layers, and to move the cache state update calculation out of the critical path of the forward pass of the layer.
