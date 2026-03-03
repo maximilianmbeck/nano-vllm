@@ -1,6 +1,5 @@
 import json
 import logging
-from dataclasses import asdict
 
 import pytest
 import torch
@@ -11,7 +10,7 @@ from nanovllm.models.xlstm_distill import (
     xLSTMDistillConfig,
     xLSTMDistillForCausalLM,
 )
-from nanovllm.utils.context import set_context
+from nanovllm.utils.context import get_context, set_context
 from nanovllm.utils.loader import load_model, safetensors_to_state_dict, save_model
 
 from ..utils.model_forward import create_sequences_and_positions
@@ -50,7 +49,7 @@ default_attention_config = {
     "bgate_hard_topk": None,
     "use_native_kernel": False,
     "mlstm_kernel_kwargs": {
-        "chunkwise_kernel": "chunkwise--native_custbw",
+        "chunkwise_kernel": "chunkwise--triton_limit_chunk",  # "chunkwise--native_custbw",
         "eps": 1e-8,
         "chunk_size": 128,
     },
@@ -273,27 +272,29 @@ def test_xlstm_llama_ref_logit_match__no_tp(
         "Loading the converted checkpoint into the nano-vLLM xLSTM distill model."
     )
     xlstm_distill_config = xLSTMDistillConfig(**config_dict)
+    LOGGER.info(f"Nano vLLM xLSTM distill config created: {xlstm_distill_config}")
     xlstm_distill_model = xLSTMDistillForCausalLM(
         xlstm_distill_config, tp_rank=0, tp_size=1
     )
-
-    xlstm_distill_model.allocate_cache(num_cache_blocks=len(seq_lens))
 
     load_model(xlstm_distill_model, str(converted_checkpoint_folder))
 
     LOGGER.info("Running nano vLLM xLSTM distill model and comparing logits...")
     xlstm_distill_model.to(device="cuda", dtype=dtype)
+    xlstm_distill_model.allocate_cache(num_cache_blocks=len(seq_lens))
 
     input_ids = input_ids.to(device="cuda", dtype=torch.int64, non_blocking=True)
     positions = positions.to(device="cuda", dtype=torch.int64, non_blocking=True)
     cu_seqlens = cu_seqlens.to(device="cuda", dtype=torch.int32, non_blocking=True)
-
     set_context(
         is_prefill=True,
         cu_seqlens_q=cu_seqlens,
+        cu_seqlens_k=cu_seqlens,
         max_seqlen_q=max_seqlen,
+        max_seqlen_k=max_seqlen,
         return_all_logits=True,
     )
+    LOGGER.info(f"Context set for prefill with cu_seqlens: {get_context()}")
     with torch.no_grad():
         hidden_states = xlstm_distill_model(input_ids, positions)
         logits = xlstm_distill_model.compute_logits(hidden_states)
@@ -306,6 +307,7 @@ def test_xlstm_llama_ref_logit_match__no_tp(
         f"Logits shape mismatch: got {logits.shape}, expected {ref_logits.shape}"
     )
 
+    # TODO from here
     # TODO get this to work
     # diffs = check_diffs_logits(
     #     logits_ref=ref_logits,
