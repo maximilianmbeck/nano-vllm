@@ -3,7 +3,7 @@ import torch.distributed as dist
 from torch import nn
 from transformers import Qwen3Config
 
-from nanovllm.layers.attention import Attention
+from nanovllm.layers.attention import Attention, AttentionConfig
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
 from nanovllm.layers.linear import (
@@ -71,10 +71,12 @@ class Qwen3Attention(nn.Module):
             )
         )
         self.attn = Attention(
-            self.num_heads,
-            self.head_dim,
-            self.scaling,
-            self.num_kv_heads,
+            config=AttentionConfig(
+                num_heads_q=self.num_heads,
+                head_size=self.head_dim,
+                attn_scaling=self.scaling,
+                num_heads_kv=self.num_kv_heads,
+            )
         )
         if not self.qkv_bias:
             self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)

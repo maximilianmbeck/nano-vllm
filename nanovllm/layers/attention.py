@@ -5,6 +5,8 @@ Multi-turn conversation is supported via prefix cache.
 
 """
 
+from dataclasses import dataclass
+
 import torch
 import triton
 import triton.language as tl
@@ -50,10 +52,10 @@ def store_kvcache(
     The slot mapping indicates the actual cache slot indices in the allocated kv cache.
     """
     # N = number of tokens
-    N, num_heads, head_dim = key.shape
-    D = num_heads * head_dim
+    N, num_heads, head_size = key.shape
+    D = num_heads * head_size
     assert key.stride(-1) == 1 and value.stride(-1) == 1
-    assert key.stride(1) == head_dim and value.stride(1) == head_dim
+    assert key.stride(1) == head_size and value.stride(1) == head_size
     assert k_cache.stride(1) == D and v_cache.stride(1) == D
     assert slot_mapping.numel() == N
     # Naively parallelize over tokens, copy the key and value tensors to the kv cache according to the slot mapping.
@@ -62,28 +64,32 @@ def store_kvcache(
     )
 
 
+@dataclass
+class AttentionConfig:
+    num_heads_q: int
+    num_heads_kv: int
+    head_size: int
+    attn_scaling: float
+
+
 class Attention(nn.Module):
+    config_class = AttentionConfig
+
     def __init__(
         self,
-        num_heads,
-        head_dim,
-        scale,
-        num_kv_heads,
+        config: AttentionConfig,
     ):
         super().__init__()
-        self.num_heads = num_heads
-        self.head_dim = head_dim
-        self.scale = scale
-        self.num_kv_heads = num_kv_heads
+        self.config = config
         # The kv cache is allocated in the ModelRunner in the allocate_kv_cache method
         self.k_cache = self.v_cache = torch.tensor(
             []
-        )  # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_dim)
+        )  # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_size)
 
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     ) -> torch.Tensor:
-        # shape q: (N, num_heads, head_dim), kv: (N, num_kv_heads, head_dim)
+        # shape q: (N, num_heads, head_size), kv: (N, num_kv_heads, head_size)
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
@@ -94,7 +100,7 @@ class Attention(nn.Module):
                 k, v = (
                     k_cache,
                     v_cache,
-                )  # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_dim)
+                )  # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_size)
             o = flash_attn_varlen_func(
                 q,
                 k,
@@ -103,7 +109,7 @@ class Attention(nn.Module):
                 cu_seqlens_q=context.cu_seqlens_q,
                 max_seqlen_k=context.max_seqlen_k,
                 cu_seqlens_k=context.cu_seqlens_k,
-                softmax_scale=self.scale,
+                softmax_scale=self.config.attn_scaling,
                 causal=True,
                 block_table=context.block_tables,
             )
@@ -114,7 +120,7 @@ class Attention(nn.Module):
                 v_cache,
                 cache_seqlens=context.context_lens,
                 block_table=context.block_tables,
-                softmax_scale=self.scale,
+                softmax_scale=self.config.attn_scaling,
                 causal=True,
             )
         return o
