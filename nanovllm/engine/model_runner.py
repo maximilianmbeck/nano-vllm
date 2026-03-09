@@ -47,6 +47,7 @@ class ModelRunner:
         hf_config = config.hf_config
         assert hf_config is not None
         self.block_size = config.kvcache_block_size
+        hf_config.kv_cache_block_size = config.kvcache_block_size  # Hack: we manually set this attribute, TODO: think of a separate cache config
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
         self.rank = rank
@@ -206,9 +207,9 @@ class ModelRunner:
         # Set the kv cache for each attention module to the corresponding slice of the allocated kv cache.
         layer_id = 0
         for module in self.model.modules():
-            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
+            if hasattr(module, "cache"):
+                module.cache.k_cache = self.kv_cache[0, layer_id]
+                module.cache.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]) -> torch.Tensor:

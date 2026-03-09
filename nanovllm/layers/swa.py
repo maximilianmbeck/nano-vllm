@@ -200,7 +200,6 @@ class SWACache(Cache[SWACacheState]):
         head_size: int,
         window_size: int,
         num_sink_tokens: int,
-        num_cache_blocks: int | None = None,
     ) -> None:
 
         self.num_heads_kv = num_heads_kv
@@ -209,7 +208,7 @@ class SWACache(Cache[SWACacheState]):
         self.num_sink_tokens = num_sink_tokens
         # The total number of SWA cache slots is the number of fixed memory slots allocated for the sliding window mechanism,
         # which determines how many requests can be served concurrently.
-        self.num_cache_blocks = num_cache_blocks
+        self.num_cache_blocks: int | None = None
         # The total cache size
         self.total_cache_size = window_size + num_sink_tokens
 
@@ -230,7 +229,7 @@ class SWACache(Cache[SWACacheState]):
     def tensor_names(cls) -> list[str]:
         return ["k_cache", "v_cache", "cache_positions"]
 
-    def tensor_shapes(self):
+    def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
         return {
             "k_cache": (self.total_cache_size, self.num_heads_kv, self.head_size),
             "v_cache": (self.total_cache_size, self.num_heads_kv, self.head_size),
@@ -252,23 +251,20 @@ class SWACache(Cache[SWACacheState]):
 
         self.num_cache_blocks = num_cache_blocks
 
+        cache_shape = (
+            self.num_cache_blocks,
+            self.total_cache_size,
+            self.num_heads_kv,
+            self.head_size,
+        )
+
         self.k_cache = torch.empty(
-            (
-                self.num_cache_blocks,
-                self.total_cache_size,
-                self.num_heads_kv,
-                self.head_size,
-            ),
+            cache_shape,
             dtype=dtype,
             device=device,
         )
         self.v_cache = torch.empty(
-            (
-                self.num_cache_blocks,
-                self.total_cache_size,
-                self.num_heads_kv,
-                self.head_size,
-            ),
+            cache_shape,
             dtype=dtype,
             device=device,
         )

@@ -20,6 +20,7 @@ class Qwen3Attention(nn.Module):
         hidden_size: int,
         num_heads: int,
         num_kv_heads: int,
+        kv_cache_block_size: int,
         max_position: int = 4096 * 32,
         head_dim: int | None = None,
         rms_norm_eps: float = 1e-06,
@@ -76,6 +77,7 @@ class Qwen3Attention(nn.Module):
                 head_size=self.head_dim,
                 attn_scaling=self.scaling,
                 num_heads_kv=self.num_kv_heads,
+                kv_cache_block_size=kv_cache_block_size,
             )
         )
         if not self.qkv_bias:
@@ -114,6 +116,7 @@ class Qwen3DecoderLayer(nn.Module):
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
+            kv_cache_block_size=config.kv_cache_block_size,  # Hack: we manually set this attribute, TODO: think of a separate cache config
             max_position=config.max_position_embeddings,
             rms_norm_eps=config.rms_norm_eps,
             qkv_bias=getattr(config, "attention_bias", True),

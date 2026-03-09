@@ -13,6 +13,7 @@ import triton.language as tl
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from torch import nn
 
+from nanovllm.layers.interface import Cache, CacheState
 from nanovllm.utils.context import get_context
 
 
@@ -65,11 +66,103 @@ def store_kvcache(
 
 
 @dataclass
+class KVCacheState(CacheState):
+    block_size: int
+
+    # The KV cache is stateless for now
+
+
+class KVCache(Cache[KVCacheState]):
+    def __init__(self, num_heads_kv: int, head_size: int, block_size: int):
+        self.num_heads_kv = num_heads_kv
+        self.head_size = head_size
+        self.block_size = block_size
+        self.num_cache_blocks: int | None = None
+
+        self._cache_state = KVCacheState(block_size=block_size)
+
+        # shape: (num_cache_blocks, block_size, num_heads_kv, head_size)
+        self.k_cache = torch.tensor([])
+        self.v_cache = torch.tensor([])
+
+    @classmethod
+    def tensor_names(cls) -> list[str]:
+        return ["k_cache", "v_cache"]
+
+    def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
+        assert self.num_cache_blocks is not None, (
+            "Cache must be allocated before getting tensor shapes."
+        )
+        return {
+            "k_cache": (
+                self.num_cache_blocks,
+                self.block_size,
+                self.num_heads_kv,
+                self.head_size,
+            ),
+            "v_cache": (
+                self.num_cache_blocks,
+                self.block_size,
+                self.num_heads_kv,
+                self.head_size,
+            ),
+        }
+
+    def allocate_cache(
+        self,
+        num_cache_blocks: int,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> dict[str, torch.Tensor]:
+        self.num_cache_blocks = num_cache_blocks
+        cache_shape = (
+            num_cache_blocks,
+            self.block_size,
+            self.num_heads_kv,
+            self.head_size,
+        )
+        self.k_cache = torch.empty(cache_shape, dtype=dtype, device=device)
+        self.v_cache = torch.empty(cache_shape, dtype=dtype, device=device)
+
+        return {
+            cache_tensor_name: getattr(self, cache_tensor_name)
+            for cache_tensor_name in self.tensor_names()
+        }
+
+    def load_cache_(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        is_prefill: bool,
+        has_prefix: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # shape kv: (N, num_kv_heads, head_size)
+        if self.is_cache_allocated:
+            # If cache is already allocated, we can directly use the allocated cache tensors.
+            store_kvcache(key, value, self.k_cache, self.v_cache, slot_mapping)
+        if is_prefill and not has_prefix:
+            return key, value
+        else:
+            # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_size)
+            return self.k_cache, self.v_cache
+
+    def update_cache(self, *args, **kwargs):
+        # The cache is updated in place in the load_cache_ method, so we don't need to do anything here.
+        pass
+
+    def reset(self, *args, **kwargs):
+        # The cache does not need to be reset. It will be overwritten in place in the load_cache_ method.
+        pass
+
+
+@dataclass
 class AttentionConfig:
     num_heads_q: int
     num_heads_kv: int
     head_size: int
     attn_scaling: float
+    kv_cache_block_size: int
 
 
 class Attention(nn.Module):
@@ -82,29 +175,39 @@ class Attention(nn.Module):
         super().__init__()
         self.config = config
         # The kv cache is allocated in the ModelRunner in the allocate_kv_cache method
-        self.k_cache = self.v_cache = torch.tensor(
-            []
-        )  # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_size)
+        self.cache = KVCache(
+            num_heads_kv=config.num_heads_kv,
+            head_size=config.head_size,
+            block_size=config.kv_cache_block_size,
+        )
 
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     ) -> torch.Tensor:
         # shape q: (N, num_heads, head_size), kv: (N, num_kv_heads, head_size)
         context = get_context()
-        k_cache, v_cache = self.k_cache, self.v_cache
-        if k_cache.numel() and v_cache.numel():
-            store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+        # has_prefix is true in multi-turn conversations. We need to use block tables for flash attention.
+        k_cache, v_cache = self.cache.load_cache_(
+            key=k,
+            value=v,
+            slot_mapping=context.slot_mapping,
+            is_prefill=context.is_prefill,
+            has_prefix=context.block_tables is not None,
+        )
+
         if context.is_prefill:
             if context.block_tables is not None:  # prefix cache
                 # In case of prefix cache (multi-turn conversation), we need to use block tables for flash attention.
-                k, v = (
-                    k_cache,
-                    v_cache,
-                )  # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_size)
+                # shape: (N_kv_cache_slots, block_size, num_kv_heads, head_size)
+                assert k_cache.shape[1:] == (
+                    self.config.kv_cache_block_size,
+                    self.config.num_heads_kv,
+                    self.config.head_size,
+                )
             o = flash_attn_varlen_func(
                 q,
-                k,
-                v,
+                k_cache,
+                v_cache,
                 max_seqlen_q=context.max_seqlen_q,
                 cu_seqlens_q=context.cu_seqlens_q,
                 max_seqlen_k=context.max_seqlen_k,

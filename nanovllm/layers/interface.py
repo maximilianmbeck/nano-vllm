@@ -129,7 +129,7 @@ class Cache(ABC, Generic[TCacheState]):
         num_cache_blocks: int,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-    ) -> dict[str, dict[str, torch.Tensor]]:
+    ) -> dict[str, torch.Tensor]:
         """
         Allocates the cache for the module. The cache is used to store intermediate results during inference.
         The number of cache blocks indicates the maximum number of sequences that can be processed in parallel.
