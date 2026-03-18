@@ -6,6 +6,7 @@ from transformers import Qwen3Config
 from nanovllm.layers.attention import Attention, AttentionConfig
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
+from nanovllm.layers.interface import ModelWithCache
 from nanovllm.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
@@ -187,7 +188,7 @@ class Qwen3Model(nn.Module):
         return hidden_states
 
 
-class Qwen3ForCausalLM(nn.Module):
+class Qwen3ForCausalLM(ModelWithCache):
     config_class = Qwen3Config
 
     packed_modules_mapping = {

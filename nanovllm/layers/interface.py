@@ -104,6 +104,14 @@ class Cache(ABC, Generic[TCacheState]):
         """
         pass
 
+    def cache_block_bytes(self, dtype: torch.dtype = None) -> int:
+        """Return the cache size (for one block) in bytes, which can be used to determine how many blocks to allocate for each sequence in the block manager based on the target GPU memory utilization."""
+        total_bytes = 0
+        dtype = dtype or self.dtype
+        for _, shape in self.tensor_shapes().items():
+            total_bytes += torch.tensor(shape).prod().item() * dtype.itemsize
+        return total_bytes
+
     @property
     def is_cache_allocated(self) -> bool:
         """
@@ -206,3 +214,16 @@ class ModelWithCache(nn.Module):
                 cache_dict[layer_idx].update(module_cache)
 
         return dict(cache_dict)
+
+    def get_cache_size_in_bytes(self) -> int:
+        """
+        Returns the total cache size in bytes for all caches in the model, which can be used to determine how many blocks to allocate for each sequence in the block manager based on the target GPU memory utilization.
+        """
+        total_cache_size = 0
+        for module in self.modules():
+            if isinstance(module, LayerWithCache) and module.cache is not None:
+                cache_dtype = module.cache.dtype
+                if cache_dtype is None:
+                    cache_dtype = next(self.parameters()).dtype
+                total_cache_size += module.cache.cache_block_bytes(dtype=cache_dtype)
+        return total_cache_size

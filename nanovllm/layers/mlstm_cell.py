@@ -107,14 +107,18 @@ class mLSTMCache(Cache[mLSTMCacheState]):
         )  # shape: (num_memory_state_slots, num_heads, head_size_qk)
         self.m_cache = torch.tensor([])  # shape: (num_memory_state_slots, num_heads, 1)
 
+    @property
+    def dtype(self) -> torch.dtype | None:
+        if self.state_dtype is not None:
+            return self.state_dtype
+        else:
+            return super().dtype
+
     @classmethod
     def tensor_names(cls) -> list[str]:
         return ["c_cache", "n_cache", "m_cache"]
 
     def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
-        assert self.num_cache_blocks is not None, (
-            "Cache must be allocated before getting tensor shapes."
-        )
         return {
             "c_cache": (self.num_heads, self.head_size_qk, self.head_size_v),
             "n_cache": (self.num_heads, self.head_size_qk),

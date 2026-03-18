@@ -90,18 +90,13 @@ class KVCache(Cache[KVCacheState]):
         return ["k_cache", "v_cache"]
 
     def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
-        assert self.num_cache_blocks is not None, (
-            "Cache must be allocated before getting tensor shapes."
-        )
         return {
             "k_cache": (
-                self.num_cache_blocks,
                 self.block_size,
                 self.num_heads_kv,
                 self.head_size,
             ),
             "v_cache": (
-                self.num_cache_blocks,
                 self.block_size,
                 self.num_heads_kv,
                 self.head_size,

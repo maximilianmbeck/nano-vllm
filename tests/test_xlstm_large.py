@@ -83,16 +83,28 @@ def test_cache_allocation(
     xlstm_large = xLSTMLargeForCausalLM(xlstm_large_config, tp_rank=0, tp_size=1)
     xlstm_large.to(device="cuda", dtype=torch.float16)
 
+    LOGGER.info("Testing cache allocation for nano vLLM xLSTM large model...")
+    LOGGER.info(f"Cache size in bytes: {xlstm_large.get_cache_size_in_bytes()}")
+
     allocated_caches = xlstm_large.allocate_cache(num_cache_blocks=13)
     assert len(allocated_caches) == xlstm_large_config.num_blocks
+    total_cache_size_acc = 0
     for layer_idx, cache_dict in allocated_caches.items():
+        layer_cache_size = sum(
+            tensor.numel() * tensor.element_size() for tensor in cache_dict.values()
+        )
+        total_cache_size_acc += layer_cache_size
+        LOGGER.info(f"Layer {layer_idx} cache size: {layer_cache_size} bytes")
         for tensor_name, tensor in cache_dict.items():
             LOGGER.info(
-                f"Layer {layer_idx} - {tensor_name}: shape={tensor.shape}, dtype={tensor.dtype}, device={tensor.device}"
+                f"Layer {layer_idx} - {tensor_name}: shape={tensor.shape}, dtype={tensor.dtype}, device={tensor.device}, bytes={tensor.numel() * tensor.element_size()}"
             )
             assert tensor.shape[0] == 13, (
                 f"Cache tensor {tensor_name} in layer {layer_idx} has insufficient cache blocks allocated: expected at least 13, got {tensor.shape[0]}"
             )
+    assert total_cache_size_acc == xlstm_large.get_cache_size_in_bytes() * 13, (
+        f"Total cache size mismatch: expected {xlstm_large.get_cache_size_in_bytes() * 13} bytes, got {total_cache_size_acc} bytes"
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU.")

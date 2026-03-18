@@ -69,7 +69,6 @@ class ModelRunner:
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
-        self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
@@ -168,49 +167,28 @@ class ModelRunner:
         is created in prepare_prefill() and prepare_decode().
         """
         config = self.config
-        hf_config = config.hf_config
-        # GPU memory info
-        free, total = torch.cuda.mem_get_info()
-        used = total - free
-        peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
-        current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        # Number of key-value heads per GPU
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
-        head_dim = getattr(
-            hf_config,
-            "head_dim",
-            hf_config.hidden_size // hf_config.num_attention_heads,
-        )
-        # size of one block of kv cache for all layers and all heads, in bytes
-        block_bytes = (
-            2
-            * hf_config.num_hidden_layers
-            * self.block_size
-            * num_kv_heads
-            * head_dim
-            * hf_config.dtype.itemsize
-        )
-        # calculate number of block to allocate for kv cache
-        config.num_kvcache_blocks = (
-            int(total * config.gpu_memory_utilization - used - peak + current)
-            // block_bytes
-        )
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(
-            2,
-            hf_config.num_hidden_layers,
-            config.num_kvcache_blocks,  # Will be distributed over batch and sequence dim
-            self.block_size,
-            num_kv_heads,
-            head_dim,
-        )
-        # Set the kv cache for each attention module to the corresponding slice of the allocated kv cache.
-        layer_id = 0
-        for module in self.model.modules():
-            if hasattr(module, "cache"):
-                module.cache.k_cache = self.kv_cache[0, layer_id]
-                module.cache.v_cache = self.kv_cache[1, layer_id]
-                layer_id += 1
+
+        if config.num_kvcache_blocks > 0:
+            num_kvcache_blocks = config.num_kvcache_blocks
+        else:
+            self.warmup_model()
+            # GPU memory info
+            free, total = torch.cuda.mem_get_info()
+            used = total - free
+            peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
+            current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+            # size of one block of cache for all layers and all heads, in bytes
+            block_bytes = self.model.get_cache_size_in_bytes()
+            # calculate number of block to allocate for kv cache
+            num_kvcache_blocks = (
+                int(total * config.gpu_memory_utilization - used - peak + current)
+                // block_bytes
+            )
+            config.num_kvcache_blocks = num_kvcache_blocks
+
+        assert num_kvcache_blocks > 0
+
+        self.cache_dict = self.model.allocate_cache(num_cache_blocks=num_kvcache_blocks)
 
     def prepare_block_tables(self, seqs: list[Sequence]) -> torch.Tensor:
         """Creates a block table tensor of shape (N_seq, max_num_blocks).
