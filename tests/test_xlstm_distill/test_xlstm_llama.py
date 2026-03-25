@@ -309,6 +309,12 @@ def test_xlstm_llama_ref_logit_match__no_tp(
 
     # TODO from here
     # TODO get this to work
+
+    # Open Todos:
+    # - use the correct normalizer within the mlstm kernel
+    # - add the qk feature functions
+    # - check if rope is applied correctly
+
     # diffs = check_diffs_logits(
     #     logits_ref=ref_logits,
     #     logits_test=logits,

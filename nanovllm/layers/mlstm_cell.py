@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from nanovllm.layers.activation import SoftCap
-from nanovllm.layers.interface import Cache, CacheState
+from nanovllm.layers.interface import Cache, CacheState, LayerWithCache
 from nanovllm.layers.linear import divide
 from nanovllm.layers.normalization import MultiHeadLayerNorm
 from nanovllm.layers.utils import batch_to_seqs, seqs_to_batch
@@ -246,7 +246,7 @@ class mLSTMCache(Cache[mLSTMCacheState]):
         self.m_cache[cache_block_table] = m_state
 
 
-class mLSTMCell(nn.Module):
+class mLSTMCell(nn.Module, LayerWithCache):
     """
     mLSTM cell implementation for inference.
 

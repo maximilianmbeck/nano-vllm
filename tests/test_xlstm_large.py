@@ -10,7 +10,7 @@ from nanovllm.models.xlstm_large import (
     create_xlstm_large_model_config,
     xLSTMLargeForCausalLM,
 )
-from nanovllm.utils.context import set_context
+from nanovllm.utils.context import get_context, set_context
 from nanovllm.utils.loader import load_model, safetensors_to_state_dict, save_model
 
 try:
@@ -171,16 +171,28 @@ def test__xlstm_ref_logit_match__no_tp(
     LOGGER.info("Running nano vLLM xLSTM large model...")
     xlstm_large.to(device="cuda", dtype=dtype)
 
+    # Allocate more than enough cache blocks for the test sequences
+    cache_dict = xlstm_large.allocate_cache(num_cache_blocks=100)
+
     input_ids = input_ids.to(device="cuda", dtype=torch.int64, non_blocking=True)
     positions = positions.to(device="cuda", dtype=torch.int64, non_blocking=True)
     cu_seqlens = cu_seqlens.to(device="cuda", dtype=torch.int32, non_blocking=True)
+    # Dummy cache block table for testing. We add an offset of 10 to ensure the cache slot indices go beyond the number of seqs.
+    cache_block_table = (
+        torch.arange(len(seq_lens), device="cuda", dtype=torch.int32) + 10
+    )
+    cache_block_table = cache_block_table.to(
+        device="cuda", dtype=torch.int32, non_blocking=True
+    )
 
     set_context(
         is_prefill=True,
         cu_seqlens_q=cu_seqlens,
         max_seqlen_q=max_seqlen,
         return_all_logits=True,
+        cache_block_table=cache_block_table,
     )
+    LOGGER.info(f"Context set, running forward pass: {get_context()}")
     with torch.no_grad():
         hidden_states = xlstm_large(input_ids, positions)
         logits = xlstm_large.compute_logits(hidden_states)

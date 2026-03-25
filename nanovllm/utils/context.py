@@ -64,6 +64,7 @@ def set_context(
     slot_mapping=None,
     context_lens=None,
     block_tables=None,
+    cache_block_table=None,
     return_all_logits=False,
 ):
     global _CONTEXT
@@ -76,6 +77,7 @@ def set_context(
         slot_mapping=slot_mapping,
         context_lens=context_lens,
         block_tables=block_tables,
+        cache_block_table=cache_block_table,
         return_all_logits=return_all_logits,
     )
 

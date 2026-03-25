@@ -145,6 +145,7 @@ class mLSTMLayer(nn.Module):
 
     @torch.compile
     def _ogate_mul(self, h: torch.Tensor, ogate_preact: torch.Tensor) -> torch.Tensor:
+        h = h.flatten(1)  # (N, num_heads, head_size_v) -> (N, num_heads * head_size_v)
         ogate = self.ogate_act_fn(ogate_preact)
         return h * ogate
 
@@ -193,8 +194,8 @@ class mLSTMLayer(nn.Module):
             positions=positions,
             cu_seqlens=context.cu_seqlens_q,
             max_seqlen=context.max_seqlen_q,
-            memory_state_table=None,  # TODO: pass memory_state_table when implementing state caching
-        )  # (N, num_heads * head_size_v)
+            cache_block_table=context.cache_block_table,
+        )  # (N, num_heads, head_size_v)
         output = self._ogate_mul(h, ogate_preact)  # (N, num_heads * head_size_v)
         output = self.out_proj(output)  # (N, hidden_size)
         return output

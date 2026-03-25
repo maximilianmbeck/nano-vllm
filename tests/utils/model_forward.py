@@ -83,6 +83,8 @@ def load_and_run_model(
     load_model(model, model_checkpoint)
     LOGGER.debug(f"after model loading: {next(model.parameters()).device}")
 
+    cache = model.allocate_cache(num_cache_blocks=100)
+
     torch.set_default_dtype(default_dtype)
     torch.set_default_device("cpu")
     dist.barrier()  # Ensure all processes have loaded the model before proceeding
