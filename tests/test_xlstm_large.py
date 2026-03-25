@@ -30,7 +30,8 @@ from .utils.model_forward import (
 
 LOGGER = logging.getLogger(__name__)
 
-XLSTM_7B_CKPT_PATH = "/nfs-gpu/xlstm-distillation/work_max/models/2602/xlstm_7b"
+# XLSTM_7B_CKPT_PATH = "/nfs-gpu/xlstm-distillation/work_max/models/2602/xlstm_7b"
+XLSTM_7B_CKPT_PATH = "/nfs-gpu/users_work/beck/cache/huggingface/hub/models--NX-AI--xLSTM-7b/snapshots/9dc507bd0939cf372a4a4f667335651d8e49dddb"
 
 
 def setup_xlstm_large(
@@ -63,6 +64,7 @@ def setup_xlstm_large(
         checkpoint_path=checkpoint_folder,
         enforce_eager=True,
         tensor_parallel_size=tp_size,
+        tokenizer=tokenizer,
     )
     return llm, tokenizer
 
@@ -108,25 +110,19 @@ def test_xlstm_large_generation(
         tp_size=1,
     )
     LOGGER.info("Testing generation with nano vLLM xLSTM large model...")
-    # TODO from here: get model warmup to work
-    # prompts = [
-    #     tokenizer.apply_chat_template(
-    #         [{"role": "user", "content": example["prompt"]}],
-    #         tokenize=False,
-    #         add_generation_prompt=True,
-    #     )
-    #     for example in examples_qwen3_0_6B
-    # ]
+    prompts = [tokenizer.encode(example["prompt"]) for example in examples_qwen3_0_6B]
+    print(prompts)
+    # greedy sampling, temperature = None
+    sampling_params = SamplingParams(temperature=None, max_tokens=256)
 
-    # # greedy sampling, temperature = None
-    # sampling_params = SamplingParams(temperature=None, max_tokens=256)
+    completions = llm.generate(prompts, sampling_params)
 
-    # completions = llm.generate(prompts, sampling_params)
-
-    # llm.exit()
-    # del llm
-    # torch.cuda.empty_cache()
-    # LOGGER.info(f"Generated completions: {[completion['text'] for completion in completions]}")
+    llm.exit()
+    del llm
+    torch.cuda.empty_cache()
+    LOGGER.info(
+        f"Generated completions: {[completion['text'] for completion in completions]}"
+    )
 
 
 def test_cache_allocation(

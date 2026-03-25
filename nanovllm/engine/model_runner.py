@@ -24,6 +24,7 @@ Only rank=0 returns the logits, other ranks return None.
 """
 
 import logging
+import os
 import pickle
 from multiprocessing.shared_memory import SharedMemory
 from multiprocessing.synchronize import Event
@@ -54,7 +55,7 @@ class ModelRunner:
             "nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank
         )
         logging.basicConfig(
-            level=logging.INFO,
+            level=os.environ.get("LOG_LEVEL", logging.INFO),
             format=f"[R{rank}] "
             + "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
             force=True,
@@ -157,9 +158,13 @@ class ModelRunner:
         num_seqs = min(
             max_num_batched_tokens // max_model_len, self.config.max_num_seqs
         )
+        LOGGER.debug(
+            f"Warming up the model with {num_seqs} sequences of length {max_model_len} ..."
+        )
         seqs = [Sequence([0] * max_model_len) for _ in range(num_seqs)]
         self.run(seqs, True)
         torch.cuda.empty_cache()
+        LOGGER.debug("Finished warmup.")
 
     def allocate_kv_cache(self):
         """Allocate the kv cache for all layers and heads based on the GPU memory statistics collected during warmup.
@@ -190,6 +195,8 @@ class ModelRunner:
             config.num_kv_cache_blocks = num_kvcache_blocks
 
         assert num_kvcache_blocks > 0
+
+        LOGGER.debug(f"Allocating KV cache with {num_kvcache_blocks} blocks.")
 
         self.cache_dict = self.model.allocate_cache(num_cache_blocks=num_kvcache_blocks)
 

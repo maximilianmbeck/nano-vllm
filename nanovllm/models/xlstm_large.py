@@ -13,6 +13,7 @@ from nanovllm.layers.interface import ModelWithCache
 from nanovllm.layers.linear import QKVOIFParallelLinear, RowParallelLinear, divide
 from nanovllm.layers.mlstm_cell import mLSTMCell, mLSTMCellConfig
 from nanovllm.layers.normalization import RMSNorm
+from nanovllm.utils.compile import maybe_compile
 from nanovllm.utils.context import get_context
 
 try:
@@ -143,7 +144,7 @@ class mLSTMLayer(nn.Module):
             tp_size=tp_size,
         )
 
-    @torch.compile
+    @maybe_compile
     def _ogate_mul(self, h: torch.Tensor, ogate_preact: torch.Tensor) -> torch.Tensor:
         h = h.flatten(1)  # (N, num_heads, head_size_v) -> (N, num_heads * head_size_v)
         ogate = self.ogate_act_fn(ogate_preact)

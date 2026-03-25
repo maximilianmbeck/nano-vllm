@@ -14,7 +14,7 @@ from nanovllm.sampling_params import SamplingParams
 
 
 class LLMEngine:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, tokenizer: AutoTokenizer | None = None) -> None:
 
         # Setup ModelRunner processes and inter-process communication for tensor parallelism.
         self.ps = []
@@ -31,9 +31,12 @@ class LLMEngine:
             self.events.append(event)
         self.model_runner = ModelRunner(config, 0, self.events)
 
-        self.tokenizer: Tokenizer = AutoTokenizer.from_pretrained(
-            config.checkpoint_path, use_fast=True
-        )
+        if tokenizer is not None:
+            self.tokenizer = tokenizer
+        else:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                config.checkpoint_path, use_fast=True
+            )
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
 

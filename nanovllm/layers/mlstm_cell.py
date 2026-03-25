@@ -191,7 +191,7 @@ class mLSTMCache(Cache[mLSTMCacheState]):
         """
 
         if not self.is_cache_allocated:
-            raise ValueError("Cache is not allocated.")
+            return None, None, None
 
         if cache_block_table is None:
             # If no cache block table is provided, we assume direct mapping from sequence index to cache block index.
@@ -226,7 +226,8 @@ class mLSTMCache(Cache[mLSTMCacheState]):
             cache_state_new: new cache state to be set after updating the cache.
         """
         if not self.is_cache_allocated:
-            raise ValueError("Cache is not allocated.")
+            # Do not update the cache, we are in warmup.
+            return None
 
         if cache_block_table is None:
             # If no cache block table is provided, we assume direct mapping from sequence index to cache block index.
