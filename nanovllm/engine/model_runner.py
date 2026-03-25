@@ -284,14 +284,15 @@ class ModelRunner:
             slot_mapping, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         set_context(
-            True,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            slot_mapping,
-            None,
-            block_tables,
+            is_prefill=True,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            slot_mapping=slot_mapping,
+            context_lens=None,
+            block_tables=block_tables,
+            # TODO set also cache block tables
         )
         return input_ids, positions
 
@@ -308,13 +309,20 @@ class ModelRunner:
         positions: list[int] = []
         slot_mapping: list[int] = []
         context_lens: list[int] = []
+        # Cumulative sequence lengths for q and k, used for the flash attention with block tables.
+        # The first element is 0, and the i-th element is the cumulative sequence length of the first i sequences in the batch.
+        cu_seqlens_q = [0]
+        # TODO from here: swa also needs cu_seqlens_k
         for seq in seqs:
             input_ids.append(seq.last_token)
             positions.append(len(seq) - 1)
             context_lens.append(len(seq))
+            # We are decoding one token for each sequence, therefore + 1
+            cu_seqlens_q.append(cu_seqlens_q[-1] + 1)
             slot_mapping.append(
                 seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
             )
+
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
@@ -327,12 +335,20 @@ class ModelRunner:
         context_lens = torch.tensor(
             context_lens, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
+        cu_seqlens_q = torch.tensor(
+            cu_seqlens_q, dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+
         block_tables = self.prepare_block_tables(seqs)
+
         set_context(
-            False,
+            is_prefill=False,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=1,  # we are decoding one token at a time, so max_seqlen_q is 1 (no combined prefill and decode for now)
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            # TODO set also cache block tables
         )
         return input_ids, positions
 
@@ -381,8 +397,12 @@ class ModelRunner:
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int] | None:
         """Runs one either prefill or decode inference step for the given sequences."""
         # Prepare prefill or decode step
+
         input_ids, positions = (
             self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        )
+        LOGGER.debug(
+            f"Running model for {'prefill' if is_prefill else 'decode'} step with {len(seqs)} sequences. Prepared context: {get_context()}"
         )
 
         # Enable different sampling paramters for each sequence

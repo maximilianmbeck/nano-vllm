@@ -28,6 +28,7 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        # TODO from here add a cache_block_idx for fixed cache block allocation
 
     def __len__(self) -> int:
         return self.num_tokens
