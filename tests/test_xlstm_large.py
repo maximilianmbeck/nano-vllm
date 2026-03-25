@@ -38,12 +38,13 @@ def setup_xlstm_large(
     checkpoint_folder: str, overwrite_checkpoints: bool = False, tp_size: int = 1
 ) -> tuple[LLM, AutoTokenizer]:
 
+    tokenizer = AutoTokenizer.from_pretrained(XLSTM_7B_CKPT_PATH, use_fast=True)
     xlstm_ref, xlstm_ref_config = instantiate_xlstm_large_ref_model(
         config=xLSTMLargeConfigRef(
             embedding_dim=1024,
             num_heads=4,
             num_blocks=4,
-            vocab_size=2048,
+            vocab_size=tokenizer.vocab_size,
             return_last_states=True,
             mode="inference",
             chunkwise_kernel="chunkwise--triton_limit_chunk",  # xl_chunk == TFLA kernels
@@ -57,7 +58,6 @@ def setup_xlstm_large(
         overwrite_checkpoints=overwrite_checkpoints,
         checkpoint_folder=checkpoint_folder,
     )
-    tokenizer = AutoTokenizer.from_pretrained(XLSTM_7B_CKPT_PATH, use_fast=True)
 
     llm = LLM(
         model_type="xlstm_large",
