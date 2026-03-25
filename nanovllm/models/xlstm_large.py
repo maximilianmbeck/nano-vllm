@@ -300,62 +300,6 @@ class xLSTMLargeModel(nn.Module):
         return hidden_states
 
 
-class xLSTMLargeForCausalLM(ModelWithCache):
-    config_class = xLSTMLargeConfig
-
-    packed_modules_mapping = {
-        ".q": (".qkvoif_proj", "q"),
-        ".k": (".qkvoif_proj", "k"),
-        ".v": (".qkvoif_proj", "v"),
-        ".ogate_preact": (".qkvoif_proj", "o"),
-        ".igate_preact": (".qkvoif_proj", "i"),
-        ".fgate_preact": (".qkvoif_proj", "f"),
-        "proj_up_gate.": ("gate_up_proj.", 0),
-        "proj_up.": ("gate_up_proj.", 1),
-    }
-    modules_mapping = {
-        "proj_down": "down_proj",
-        "multihead_norm": "mlstm_cell.norm_multihead",
-        "out_norm": "norm_out",
-        "embedding": "backbone.embed_tokens",
-    }
-
-    def __init__(
-        self,
-        config: xLSTMLargeConfig,
-        cache_config: CacheConfig | None = None,
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
-    ):
-        super().__init__()
-        self.config = config
-        self.backbone = xLSTMLargeModel(config, tp_rank=tp_rank, tp_size=tp_size)
-        self.lm_head = ParallelLMHead(
-            config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
-        )
-        self.logit_soft_cap = SoftCap(config.output_logit_soft_cap)
-        if config.tie_word_embeddings:
-            self.lm_head.weight.data = self.backbone.embed_tokens.weight.data
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.backbone(input_ids, positions)
-
-    def compute_logits(
-        self,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        logits = self.lm_head(hidden_states)
-        if logits is None:
-            # For TP ranks > 0
-            return None
-        logits = self.logit_soft_cap(logits)
-        return logits
-
-
 def create_xlstm_large_model_config(config_dict: dict[str, Any]) -> xLSTMLargeConfig:
     def round_up_to_next_multiple_of(x: int, multiple_of: int) -> int:
         """Rounds up x to the next multiple of multiple_of."""
@@ -408,3 +352,60 @@ def create_xlstm_large_model_config(config_dict: dict[str, Any]) -> xLSTMLargeCo
             output_logit_soft_cap=config_dict.get("output_logit_soft_cap", 30.0),
             tie_word_embeddings=config_dict.get("tie_word_embeddings", False),
         )
+
+
+class xLSTMLargeForCausalLM(ModelWithCache):
+    config_class = xLSTMLargeConfig
+    config_from_dict_fn = create_xlstm_large_model_config
+
+    packed_modules_mapping = {
+        ".q": (".qkvoif_proj", "q"),
+        ".k": (".qkvoif_proj", "k"),
+        ".v": (".qkvoif_proj", "v"),
+        ".ogate_preact": (".qkvoif_proj", "o"),
+        ".igate_preact": (".qkvoif_proj", "i"),
+        ".fgate_preact": (".qkvoif_proj", "f"),
+        "proj_up_gate.": ("gate_up_proj.", 0),
+        "proj_up.": ("gate_up_proj.", 1),
+    }
+    modules_mapping = {
+        "proj_down": "down_proj",
+        "multihead_norm": "mlstm_cell.norm_multihead",
+        "out_norm": "norm_out",
+        "embedding": "backbone.embed_tokens",
+    }
+
+    def __init__(
+        self,
+        config: xLSTMLargeConfig,
+        cache_config: CacheConfig | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+    ):
+        super().__init__()
+        self.config = config
+        self.backbone = xLSTMLargeModel(config, tp_rank=tp_rank, tp_size=tp_size)
+        self.lm_head = ParallelLMHead(
+            config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
+        )
+        self.logit_soft_cap = SoftCap(config.output_logit_soft_cap)
+        if config.tie_word_embeddings:
+            self.lm_head.weight.data = self.backbone.embed_tokens.weight.data
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.backbone(input_ids, positions)
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        logits = self.lm_head(hidden_states)
+        if logits is None:
+            # For TP ranks > 0
+            return None
+        logits = self.logit_soft_cap(logits)
+        return logits

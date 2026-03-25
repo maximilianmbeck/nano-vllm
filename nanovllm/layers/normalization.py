@@ -70,7 +70,7 @@ class MultiHeadLayerNorm(nn.Module):
         self.tp_rank = tp_rank if tp_rank is not None else 0
         self.tp_size = tp_size if tp_size is not None else 1
         self.num_heads_total = num_heads
-        self.num_heads = divide(num_heads, tp_size)
+        self.num_heads = divide(num_heads, self.tp_size)
         self.head_size = head_size
         hidden_size = self.num_heads * head_size
         self.hidden_size = hidden_size

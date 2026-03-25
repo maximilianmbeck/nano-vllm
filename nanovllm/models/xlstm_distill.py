@@ -404,68 +404,6 @@ class xLSTMDistillModel(nn.Module):
         return hidden_states
 
 
-class xLSTMDistillForCausalLM(ModelWithCache):
-    config_class = xLSTMDistillConfig
-
-    packed_modules_mapping = {
-        "self_attn.q_proj": ("xlstm_attn_layer.qkvifb_proj", "q"),
-        "self_attn.k_proj": ("xlstm_attn_layer.qkvifb_proj", "k"),
-        "self_attn.v_proj": ("xlstm_attn_layer.qkvifb_proj", "v"),
-        "self_attn.igate_preact": ("xlstm_attn_layer.qkvifb_proj", "i"),
-        "self_attn.fgate_preact": ("xlstm_attn_layer.qkvifb_proj", "f"),
-        "self_attn.bgate_preact": ("xlstm_attn_layer.qkvifb_proj", "b"),
-        "mlp.gate_proj.": ("ffn.gate_up_proj.", 0),
-        "mlp.up_proj.": ("ffn.gate_up_proj.", 1),
-    }
-    # Maps from stored checkpoint keys to model attributes.
-    # If the key of this dict is a substring of a checkpoint key,
-    # it will be replaced by the corresponding value when loading the checkpoint.
-    modules_mapping = {
-        ".norm.": ".norm_out.",
-        ".mlp.down_proj": ".ffn.down_proj",
-        ".input_layernorm.": ".norm_attn.",
-        ".post_attention_layernorm.": ".norm_ffn.",
-        ".self_attn.head_proj_q": ".xlstm_attn_layer.q_head_proj",
-        ".self_attn.head_proj_k": ".xlstm_attn_layer.k_head_proj",
-        ".self_attn.o_proj": ".xlstm_attn_layer.out_proj",
-    }
-
-    def __init__(
-        self,
-        config: xLSTMDistillConfig,
-        cache_config: CacheConfig | None = None,
-        tp_rank: int | None = None,
-        tp_size: int | None = None,
-    ):
-        super().__init__()
-        self.config = config
-        self.model = xLSTMDistillModel(config, tp_rank=tp_rank, tp_size=tp_size)
-        self.lm_head = ParallelLMHead(
-            config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
-        )
-        self.logit_soft_cap = SoftCap(config.output_logit_soft_cap)
-        if config.tie_word_embeddings:
-            self.lm_head.weight.data = self.model.embed_tokens.weight.data
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.model(input_ids, positions)
-
-    def compute_logits(
-        self,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        logits = self.lm_head(hidden_states)
-        if logits is None:
-            # For TP ranks > 0
-            return None
-        logits = self.logit_soft_cap(logits)
-        return logits
-
-
 def create_xlstm_distill_config(config_dict: dict[str, Any]) -> xLSTMDistillConfig:
     native_required_keys = {
         "hidden_size",
@@ -593,6 +531,69 @@ def create_xlstm_distill_config(config_dict: dict[str, Any]) -> xLSTMDistillConf
         output_logit_soft_cap=config_dict.get("output_logit_soft_cap", 30.0),
         tie_word_embeddings=config_dict.get("tie_word_embeddings", False),
     )
+
+
+class xLSTMDistillForCausalLM(ModelWithCache):
+    config_class = xLSTMDistillConfig
+    config_from_dict_fn = create_xlstm_distill_config
+
+    packed_modules_mapping = {
+        "self_attn.q_proj": ("xlstm_attn_layer.qkvifb_proj", "q"),
+        "self_attn.k_proj": ("xlstm_attn_layer.qkvifb_proj", "k"),
+        "self_attn.v_proj": ("xlstm_attn_layer.qkvifb_proj", "v"),
+        "self_attn.igate_preact": ("xlstm_attn_layer.qkvifb_proj", "i"),
+        "self_attn.fgate_preact": ("xlstm_attn_layer.qkvifb_proj", "f"),
+        "self_attn.bgate_preact": ("xlstm_attn_layer.qkvifb_proj", "b"),
+        "mlp.gate_proj.": ("ffn.gate_up_proj.", 0),
+        "mlp.up_proj.": ("ffn.gate_up_proj.", 1),
+    }
+    # Maps from stored checkpoint keys to model attributes.
+    # If the key of this dict is a substring of a checkpoint key,
+    # it will be replaced by the corresponding value when loading the checkpoint.
+    modules_mapping = {
+        ".norm.": ".norm_out.",
+        ".mlp.down_proj": ".ffn.down_proj",
+        ".input_layernorm.": ".norm_attn.",
+        ".post_attention_layernorm.": ".norm_ffn.",
+        ".self_attn.head_proj_q": ".xlstm_attn_layer.q_head_proj",
+        ".self_attn.head_proj_k": ".xlstm_attn_layer.k_head_proj",
+        ".self_attn.o_proj": ".xlstm_attn_layer.out_proj",
+    }
+
+    def __init__(
+        self,
+        config: xLSTMDistillConfig,
+        cache_config: CacheConfig | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+    ):
+        super().__init__()
+        self.config = config
+        self.model = xLSTMDistillModel(config, tp_rank=tp_rank, tp_size=tp_size)
+        self.lm_head = ParallelLMHead(
+            config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
+        )
+        self.logit_soft_cap = SoftCap(config.output_logit_soft_cap)
+        if config.tie_word_embeddings:
+            self.lm_head.weight.data = self.model.embed_tokens.weight.data
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.model(input_ids, positions)
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        logits = self.lm_head(hidden_states)
+        if logits is None:
+            # For TP ranks > 0
+            return None
+        logits = self.logit_soft_cap(logits)
+        return logits
 
 
 def convert_xlstm_distill_checkpoint(

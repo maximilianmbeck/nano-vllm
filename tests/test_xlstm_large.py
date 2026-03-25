@@ -5,7 +5,9 @@ from dataclasses import asdict
 import numpy as np
 import pytest
 import torch
+from transformers import AutoTokenizer
 
+from nanovllm import LLM, SamplingParams
 from nanovllm.models.xlstm_large import (
     create_xlstm_large_model_config,
     xLSTMLargeForCausalLM,
@@ -27,6 +29,42 @@ from .utils.model_forward import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+XLSTM_7B_CKPT_PATH = "/nfs-gpu/xlstm-distillation/work_max/models/2602/xlstm_7b"
+
+
+def setup_xlstm_large(
+    checkpoint_folder: str, overwrite_checkpoints: bool = False, tp_size: int = 1
+) -> tuple[LLM, AutoTokenizer]:
+
+    xlstm_ref, xlstm_ref_config = instantiate_xlstm_large_ref_model(
+        config=xLSTMLargeConfigRef(
+            embedding_dim=1024,
+            num_heads=4,
+            num_blocks=4,
+            vocab_size=2048,
+            return_last_states=True,
+            mode="inference",
+            chunkwise_kernel="chunkwise--triton_limit_chunk",  # xl_chunk == TFLA kernels
+            sequence_kernel="native_sequence__triton",
+            step_kernel="triton",
+            weight_mode="single",
+            qk_dim_factor=0.5,
+            v_dim_factor=1.0,
+            chunk_size=64,
+        ),
+        overwrite_checkpoints=overwrite_checkpoints,
+        checkpoint_folder=checkpoint_folder,
+    )
+    tokenizer = AutoTokenizer.from_pretrained(XLSTM_7B_CKPT_PATH, use_fast=True)
+
+    llm = LLM(
+        model_type="xlstm_large",
+        checkpoint_path=checkpoint_folder,
+        enforce_eager=True,
+        tensor_parallel_size=tp_size,
+    )
+    return llm, tokenizer
 
 
 def instantiate_xlstm_large_ref_model(
@@ -55,6 +93,40 @@ def instantiate_xlstm_large_ref_model(
         save_model(checkpoint_folder, xlstm_ref, exist_ok=overwrite_checkpoints)
 
     return xlstm_ref, xlstm_ref_config
+
+
+def test_xlstm_large_generation(
+    test_output_folder,
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+    examples_qwen3_0_6B,  # Reusing the same examples as qwen3 for generation testing since we don't have reference generations for xlstm large yet
+):
+    checkpoint_folder = test_output_folder / "xlstm_large_checkpoints/generation/"
+
+    llm, tokenizer = setup_xlstm_large(
+        checkpoint_folder=checkpoint_folder,
+        overwrite_checkpoints=False,
+        tp_size=1,
+    )
+    LOGGER.info("Testing generation with nano vLLM xLSTM large model...")
+    # TODO from here: get model warmup to work
+    # prompts = [
+    #     tokenizer.apply_chat_template(
+    #         [{"role": "user", "content": example["prompt"]}],
+    #         tokenize=False,
+    #         add_generation_prompt=True,
+    #     )
+    #     for example in examples_qwen3_0_6B
+    # ]
+
+    # # greedy sampling, temperature = None
+    # sampling_params = SamplingParams(temperature=None, max_tokens=256)
+
+    # completions = llm.generate(prompts, sampling_params)
+
+    # llm.exit()
+    # del llm
+    # torch.cuda.empty_cache()
+    # LOGGER.info(f"Generated completions: {[completion['text'] for completion in completions]}")
 
 
 def test_cache_allocation(
@@ -301,3 +373,7 @@ def test_xlstm_large_logits_tp(
             metrics_results["bfloat16"]["topk-1_index_match"], 1.0, atol=0.01, rtol=1e-3
         )
         assert metrics_results["bfloat16"]["topk-5_index_match"] > 0.836
+
+
+def test_xlstm_large_generate():
+    pass

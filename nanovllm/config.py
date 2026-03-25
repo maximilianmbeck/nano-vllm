@@ -97,7 +97,11 @@ class Config:
         else:
             with open(Path(self.checkpoint_path) / "config.json") as f:
                 config_dict = json.load(f)
-            self.model_config = from_dict(model_config_class, config_dict)
+
+            if hasattr(model_class, "config_from_dict_fn"):
+                self.model_config = model_class.config_from_dict_fn(config_dict)
+            else:
+                self.model_config = from_dict(model_config_class, config_dict)
         return self.model_config
 
     def get_cache_config(self) -> CacheConfig:
