@@ -11,7 +11,7 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_manager = BlockManager(
-            config.num_kvcache_blocks, config.kvcache_block_size
+            config.num_kv_cache_blocks, config.kv_cache_block_size
         )
         # Queues for sequences waiting to be scheduled and currently running.
         # Sequences in the waiting queue are in the order of arrival, and sequences in the running queue are in the order of scheduling.

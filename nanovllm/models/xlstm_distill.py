@@ -12,6 +12,7 @@ from safetensors.torch import save_file
 from torch import nn
 from tqdm import tqdm
 
+from nanovllm.config import CacheConfig, ModelConfigBase
 from nanovllm.layers.activation import SoftCap
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
@@ -40,7 +41,7 @@ except ImportError:
 
 
 @dataclass
-class xLSTMDistillConfig:
+class xLSTMDistillConfig(ModelConfigBase):
     hidden_size: int
     """Model embedding dimension."""
     head_size: int
@@ -66,7 +67,7 @@ class xLSTMDistillConfig:
     rope_type: str
     """Type of RoPE (Rotary Positional Embedding) to use. E.g., 'default', 'llama3', etc."""
     rope_theta: float = 500e3
-    """Invere base frequency of the RoPE (Rotary Positional Embedding)."""
+    """Inverse base frequency of the RoPE (Rotary Positional Embedding)."""
     max_position_embeddings: int = 4096 * 32  # = 131072
     """Maximum number of position embeddings. This is used to precompute the RoPE frequencies."""
     extra_rope_params: dict | None = None
@@ -117,6 +118,10 @@ class xLSTMDistillConfig:
     # weight tying
     tie_word_embeddings: bool = False
     """Whether to tie the input and output word embedding weights."""
+
+    @property
+    def max_model_len(self) -> int:
+        return self.max_position_embeddings
 
 
 class xLSTMAttentionSWALayer(nn.Module):
@@ -428,6 +433,7 @@ class xLSTMDistillForCausalLM(ModelWithCache):
     def __init__(
         self,
         config: xLSTMDistillConfig,
+        cache_config: CacheConfig | None = None,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ):

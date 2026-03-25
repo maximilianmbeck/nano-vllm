@@ -1,9 +1,11 @@
+import sys
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from torch import nn
 
+from nanovllm.config import CacheConfig, ModelConfigBase
 from nanovllm.layers.activation import SoftCap
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
@@ -26,7 +28,7 @@ except ImportError:
 
 
 @dataclass
-class xLSTMLargeConfig:
+class xLSTMLargeConfig(ModelConfigBase):
     hidden_size: int
     """Model embedding dimension."""
     num_heads: int
@@ -90,6 +92,10 @@ class xLSTMLargeConfig:
     def __post_init__(self):
         if self.head_size_qk is None:
             self.head_size_qk = self.head_size_v
+
+    @property
+    def max_model_len(self) -> int:
+        return sys.maxsize  # No fixed maximum model length for xLSTM
 
 
 class mLSTMLayer(nn.Module):
@@ -316,6 +322,7 @@ class xLSTMLargeForCausalLM(ModelWithCache):
     def __init__(
         self,
         config: xLSTMLargeConfig,
+        cache_config: CacheConfig | None = None,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ):

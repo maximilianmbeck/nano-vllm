@@ -6,6 +6,8 @@ from typing import Generic, Protocol, TypeVar, runtime_checkable
 import torch
 from torch import nn
 
+from nanovllm.config import CacheConfig
+
 
 @runtime_checkable
 class CacheState(Protocol):
@@ -165,6 +167,7 @@ class Cache(ABC, Generic[TCacheState]):
 @runtime_checkable
 class LayerWithCache(Protocol):
     cache: Cache | None
+    cache_config: CacheConfig | None
 
 
 class ModelWithCache(nn.Module):

@@ -13,7 +13,7 @@ import triton.language as tl
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from torch import nn
 
-from nanovllm.layers.interface import Cache, CacheState
+from nanovllm.layers.interface import Cache, CacheState, LayerWithCache
 from nanovllm.utils.context import get_context
 
 
@@ -160,7 +160,7 @@ class AttentionConfig:
     kv_cache_block_size: int
 
 
-class Attention(nn.Module):
+class Attention(nn.Module, LayerWithCache):
     config_class = AttentionConfig
 
     def __init__(

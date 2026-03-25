@@ -3,6 +3,7 @@ import torch.distributed as dist
 from torch import nn
 from transformers import Qwen3Config
 
+from nanovllm.config import CacheConfig, ModelConfigBase
 from nanovllm.layers.attention import Attention, AttentionConfig
 from nanovllm.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from nanovllm.layers.feedforward import FeedForward
@@ -13,6 +14,12 @@ from nanovllm.layers.linear import (
 )
 from nanovllm.layers.normalization import RMSNorm
 from nanovllm.layers.rotary_embedding import RotaryEmbeddingConfig, get_rope
+
+
+class Qwen3NanovLLMConfig(Qwen3Config, ModelConfigBase):
+    @property
+    def max_model_len(self) -> int:
+        return self.max_position_embeddings
 
 
 class Qwen3Attention(nn.Module):
@@ -108,16 +115,18 @@ class Qwen3Attention(nn.Module):
 class Qwen3DecoderLayer(nn.Module):
     def __init__(
         self,
-        config: Qwen3Config,
+        config: Qwen3NanovLLMConfig,
+        cache_config: CacheConfig,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ) -> None:
         super().__init__()
+        self.cache_config = cache_config
         self.self_attn = Qwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
-            kv_cache_block_size=config.kv_cache_block_size,  # Hack: we manually set this attribute, TODO: think of a separate cache config
+            kv_cache_block_size=cache_config.kv_cache_block_size,
             max_position=config.max_position_embeddings,
             rms_norm_eps=config.rms_norm_eps,
             qkv_bias=getattr(config, "attention_bias", True),
@@ -158,18 +167,22 @@ class Qwen3DecoderLayer(nn.Module):
 class Qwen3Model(nn.Module):
     def __init__(
         self,
-        config: Qwen3Config,
+        config: Qwen3NanovLLMConfig,
+        cache_config: CacheConfig,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ) -> None:
         super().__init__()
         self.config = config
+        self.cache_config = cache_config
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
         )
         self.layers = nn.ModuleList(
             [
-                Qwen3DecoderLayer(config, tp_rank=tp_rank, tp_size=tp_size)
+                Qwen3DecoderLayer(
+                    config, cache_config=cache_config, tp_rank=tp_rank, tp_size=tp_size
+                )
                 for _ in range(config.num_hidden_layers)
             ]
         )
@@ -189,7 +202,7 @@ class Qwen3Model(nn.Module):
 
 
 class Qwen3ForCausalLM(ModelWithCache):
-    config_class = Qwen3Config
+    config_class = Qwen3NanovLLMConfig
 
     packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
@@ -201,12 +214,15 @@ class Qwen3ForCausalLM(ModelWithCache):
 
     def __init__(
         self,
-        config: Qwen3Config,
+        config: Qwen3NanovLLMConfig,
+        cache_config: CacheConfig,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ) -> None:
         super().__init__()
-        self.model = Qwen3Model(config, tp_rank=tp_rank, tp_size=tp_size)
+        self.model = Qwen3Model(
+            config=config, cache_config=cache_config, tp_rank=tp_rank, tp_size=tp_size
+        )
         self.lm_head = ParallelLMHead(
             config.vocab_size, config.hidden_size, tp_rank=tp_rank, tp_size=tp_size
         )

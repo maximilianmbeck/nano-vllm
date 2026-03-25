@@ -6,11 +6,17 @@ from collections import OrderedDict
 from dataclasses import asdict, is_dataclass
 from glob import glob
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
+
+if TYPE_CHECKING:
+    from nanovllm.config import CacheConfig, ModelConfigBase
+    from nanovllm.layers.interface import ModelWithCache
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -180,3 +186,22 @@ def save_model(save_dir: str | Path, model: nn.Module, exist_ok: bool = False) -
     # Save the model weights
     state_dict = model.state_dict()
     state_dict_to_safetensors(state_dict, save_dir / "model.safetensors")
+
+
+def create_and_load_model(
+    model_type: str,
+    config: "ModelConfigBase",
+    cache_config: "CacheConfig",
+    checkpoint_path: str | None = None,
+) -> "ModelWithCache":
+    """Creates a model instance of the specified type and loads the checkpoint if provided."""
+    from nanovllm.models import get_model_class
+
+    model_class = get_model_class(model_type)
+
+    model = model_class(config, cache_config=cache_config)
+
+    if checkpoint_path is not None:
+        load_model(model, path=checkpoint_path)
+
+    return model

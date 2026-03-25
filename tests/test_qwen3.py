@@ -20,7 +20,12 @@ QWEN3_0_6B_CKPT_PATH = "/nfs-gpu/users_work/beck/cache/huggingface/hub/models--Q
 def setup_qwen3_0_6b(tp_size: int = 1) -> tuple[LLM, AutoTokenizer]:
     tokenizer = AutoTokenizer.from_pretrained(QWEN3_0_6B_CKPT_PATH, use_fast=True)
 
-    llm = LLM(QWEN3_0_6B_CKPT_PATH, enforce_eager=True, tensor_parallel_size=tp_size)
+    llm = LLM(
+        model_type="qwen3",
+        checkpoint_path=QWEN3_0_6B_CKPT_PATH,
+        enforce_eager=True,
+        tensor_parallel_size=tp_size,
+    )
 
     return llm, tokenizer
 

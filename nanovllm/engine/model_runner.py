@@ -33,10 +33,10 @@ import torch.distributed as dist
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
+from nanovllm.layers.interface import ModelWithCache
 from nanovllm.layers.sampler import Sampler
-from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.utils.context import get_context, reset_context, set_context
-from nanovllm.utils.loader import load_model
+from nanovllm.utils.loader import create_and_load_model
 
 LOGGER = logging.getLogger(__name__)
 
@@ -44,10 +44,7 @@ LOGGER = logging.getLogger(__name__)
 class ModelRunner:
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
         self.config = config
-        hf_config = config.hf_config
-        assert hf_config is not None
-        self.block_size = config.kvcache_block_size
-        hf_config.kv_cache_block_size = config.kvcache_block_size  # Hack: we manually set this attribute, TODO: think of a separate cache config
+        self.block_size = config.kv_cache_block_size
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
         self.rank = rank
@@ -64,10 +61,16 @@ class ModelRunner:
         )
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
+        torch.set_default_dtype(getattr(torch, config.model_dtype))
         torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
-        load_model(self.model, config.model)
+
+        self.model: ModelWithCache = create_and_load_model(
+            model_type=config.model_type,
+            checkpoint_path=config.checkpoint_path,
+            config=config.get_model_config(),
+            cache_config=config.get_cache_config(),
+        )
+
         self.sampler = Sampler()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -168,8 +171,8 @@ class ModelRunner:
         """
         config = self.config
 
-        if config.num_kvcache_blocks > 0:
-            num_kvcache_blocks = config.num_kvcache_blocks
+        if config.num_kv_cache_blocks > 0:
+            num_kvcache_blocks = config.num_kv_cache_blocks
         else:
             self.warmup_model()
             # GPU memory info
@@ -184,7 +187,7 @@ class ModelRunner:
                 int(total * config.gpu_memory_utilization - used - peak + current)
                 // block_bytes
             )
-            config.num_kvcache_blocks = num_kvcache_blocks
+            config.num_kv_cache_blocks = num_kvcache_blocks
 
         assert num_kvcache_blocks > 0
 
