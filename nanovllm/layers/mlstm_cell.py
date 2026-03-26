@@ -82,6 +82,8 @@ def update_mlstm_cache_state(
 
 
 class mLSTMCache(Cache[mLSTMCacheState]):
+    requires_fixed_cache_blocks = True
+
     def __init__(
         self,
         num_heads: int,

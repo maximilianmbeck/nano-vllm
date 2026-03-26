@@ -73,6 +73,8 @@ class KVCacheState(CacheState):
 
 
 class KVCache(Cache[KVCacheState]):
+    requires_attention_blocks = True
+
     def __init__(self, num_heads_kv: int, head_size: int, block_size: int):
         self.num_heads_kv = num_heads_kv
         self.head_size = head_size

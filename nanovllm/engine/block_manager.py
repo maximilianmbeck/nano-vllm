@@ -1,4 +1,6 @@
 from collections import deque
+from collections.abc import Callable
+from typing import Protocol
 
 import numpy as np
 import xxhash
@@ -6,20 +8,32 @@ import xxhash
 from nanovllm.engine.sequence import Sequence
 
 
+class BlockManagerProtocol(Protocol):
+    def can_allocate(self, seq: Sequence) -> bool: ...
+
+    def allocate(self, seq: Sequence) -> None: ...
+
+    def deallocate(self, seq: Sequence) -> None: ...
+
+    def can_append(self, seq: Sequence) -> bool: ...
+
+    def may_append(self, seq: Sequence) -> None: ...
+
+
 class Block:
-    def __init__(self, block_id):
+    def __init__(self, block_id: int):
         self.block_id = block_id
         # Number of sequences sharing this block.
         self.ref_count = 0
-        # Hash of the token ids of the full prefix
+        # Hash of the token ids of the full prefix.
         self.hash = -1
-        self.token_ids = []
+        self.token_ids: list[int] = []
 
-    def update(self, hash: int, token_ids: list[int]):
+    def update(self, hash: int, token_ids: list[int]) -> None:
         self.hash = hash
         self.token_ids = token_ids
 
-    def reset(self):
+    def reset(self) -> None:
         self.ref_count = 1
         self.hash = -1
         self.token_ids = []
@@ -68,14 +82,13 @@ class BlockManager:
         """
         return len(self.free_block_ids) >= seq.num_blocks
 
-    def allocate(self, seq: Sequence):
+    def allocate(self, seq: Sequence) -> None:
         """
         Allocates blocks for the given sequence during prefill scheduling.
 
         The blocks are allocated in order. If there is a cache hit for a block (i.e. there is a block with the same hash and the same token ids),
         we reuse the block by increasing its ref count.
         If there is a cache miss for a block, we allocate a new block for it.
-
         """
         assert not seq.block_table
         h = -1
@@ -116,7 +129,7 @@ class BlockManager:
 
             seq.block_table.append(block_id)
 
-    def deallocate(self, seq: Sequence):
+    def deallocate(self, seq: Sequence) -> None:
         """
         Deallocates a sequence.
         Used during preemption in decode scheduling and when a sequence finishes.
@@ -144,7 +157,7 @@ class BlockManager:
         # If we need a new block, check if there is any free block to allocate.
         return len(self.free_block_ids) >= need_new_block
 
-    def may_append(self, seq: Sequence):
+    def may_append(self, seq: Sequence) -> None:
         """
         Used during decode scheduling after can_append returned True to actually allocate a new block if needed.
 
@@ -172,3 +185,151 @@ class BlockManager:
         # Clear and keep the hash of the last block cleared (i.e. set to -1)
         else:
             assert last_block.hash == -1
+
+
+class BlockNoPrefixCache:
+    """Block metadata for cache management without prefix caching."""
+
+    def __init__(self, block_id: int):
+        self.block_id = block_id
+        self.ref_count = 0
+        self.token_ids: list[int] = []
+
+    def update(self, token_ids: list[int]) -> None:
+        self.token_ids = token_ids
+
+    def reset(self) -> None:
+        self.ref_count = 1
+        self.token_ids = []
+
+
+class BlockManagerNoPrefixCache:
+    """Block manager variant without prefix caching.
+
+    This variant supports:
+    - attention-only models by allocating plain KV cache blocks without deduplicating prefixes,
+    - fixed-state-only models by allocating one fixed cache slot per sequence, and
+    - hybrid models that need both attention blocks and fixed-state slots.
+    """
+
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int,
+        num_fixed_cache_blocks: int = 0,
+        use_attention_blocks: bool = True,
+        use_fixed_cache_blocks: bool = False,
+        reset_fixed_cache_block_fn: Callable[[int], None] | None = None,
+    ):
+        self.block_size = block_size
+        self.use_attention_blocks = use_attention_blocks
+        self.use_fixed_cache_blocks = use_fixed_cache_blocks
+        self.reset_fixed_cache_block_fn = reset_fixed_cache_block_fn
+
+        # Block ids are from 0 to num_blocks-1 and contiguously map to the tokens in the physical KV cache.
+        self.blocks: list[BlockNoPrefixCache] = [
+            BlockNoPrefixCache(i) for i in range(num_blocks)
+        ]
+        self.free_block_ids: deque[int] = deque(range(num_blocks))
+        self.used_block_ids: set[int] = set()
+
+        self.free_fixed_cache_block_ids: deque[int] = deque(
+            range(num_fixed_cache_blocks)
+        )
+        self.used_fixed_cache_block_ids: set[int] = set()
+
+    def _allocate_block(self, block_id: int) -> BlockNoPrefixCache:
+        block = self.blocks[block_id]
+        assert block.ref_count == 0
+        block.reset()
+        self.free_block_ids.remove(block_id)
+        self.used_block_ids.add(block_id)
+        return block
+
+    def _deallocate_block(self, block_id: int) -> None:
+        assert self.blocks[block_id].ref_count == 0
+        self.used_block_ids.remove(block_id)
+        self.free_block_ids.append(block_id)
+
+    def _allocate_fixed_cache_block(self) -> int:
+        assert self.free_fixed_cache_block_ids
+        block_id = self.free_fixed_cache_block_ids.popleft()
+        self.used_fixed_cache_block_ids.add(block_id)
+        if self.reset_fixed_cache_block_fn is not None:
+            self.reset_fixed_cache_block_fn(block_id)
+        return block_id
+
+    def _deallocate_fixed_cache_block(self, block_id: int) -> None:
+        assert block_id in self.used_fixed_cache_block_ids
+        if self.reset_fixed_cache_block_fn is not None:
+            self.reset_fixed_cache_block_fn(block_id)
+        self.used_fixed_cache_block_ids.remove(block_id)
+        self.free_fixed_cache_block_ids.append(block_id)
+
+    def can_allocate(self, seq: Sequence) -> bool:
+        """Checks whether we can allocate all cache resources needed by `seq`."""
+        need_attention_blocks = seq.num_blocks if self.use_attention_blocks else 0
+        need_fixed_cache_block = (
+            1 if self.use_fixed_cache_blocks and seq.cache_block_idx == -1 else 0
+        )
+        return (
+            len(self.free_block_ids) >= need_attention_blocks
+            and len(self.free_fixed_cache_block_ids) >= need_fixed_cache_block
+        )
+
+    def allocate(self, seq: Sequence) -> None:
+        """Allocates all cache resources needed by `seq` during prefill scheduling."""
+        assert not seq.block_table
+        assert seq.cache_block_idx == -1
+
+        if self.use_fixed_cache_blocks:
+            seq.cache_block_idx = self._allocate_fixed_cache_block()
+
+        if not self.use_attention_blocks:
+            return
+
+        for i in range(seq.num_blocks):
+            token_ids = seq.block(i)
+            block_id = self.free_block_ids[0]
+            block = self._allocate_block(block_id)
+            block.update(token_ids)
+            seq.block_table.append(block_id)
+
+    def deallocate(self, seq: Sequence) -> None:
+        """Deallocates the cache resources of `seq`."""
+        for block_id in reversed(seq.block_table):
+            block = self.blocks[block_id]
+            block.ref_count -= 1
+            if block.ref_count == 0:
+                self._deallocate_block(block_id)
+
+        if seq.cache_block_idx != -1:
+            self._deallocate_fixed_cache_block(seq.cache_block_idx)
+            seq.cache_block_idx = -1
+
+        seq.num_cached_tokens = 0
+        seq.block_table.clear()
+
+    def can_append(self, seq: Sequence) -> bool:
+        """Checks whether decode can append one token for `seq` without preemption."""
+        if not self.use_attention_blocks:
+            return True
+
+        need_new_block = len(seq) % self.block_size == 1
+        return len(self.free_block_ids) >= need_new_block
+
+    def may_append(self, seq: Sequence) -> None:
+        """Allocates a new attention block if decode crosses a block boundary."""
+        if not self.use_attention_blocks:
+            return
+
+        block_table = seq.block_table
+        assert block_table, "Attention cache requires an allocated block table."
+
+        if len(seq) % self.block_size == 1:
+            block_id = self.free_block_ids[0]
+            self._allocate_block(block_id)
+            block_table.append(block_id)
+
+        last_block = self.blocks[block_table[-1]]
+        last_block.update(seq.block(seq.num_blocks - 1))

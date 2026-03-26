@@ -64,6 +64,18 @@ class Config:
     num_kv_cache_blocks: int = -1
     """Number of KV cache blocks; -1 means auto-calculate with the GPU memory utilization used during warmup."""
 
+    num_fixed_cache_blocks: int = -1
+    """Number of fixed-state cache blocks; -1 means use the same capacity as the KV cache blocks."""
+
+    enable_prefix_cache: bool = True
+    """Whether prefix cache deduplication is enabled for attention blocks."""
+
+    has_attention_cache: bool = False
+    """Whether the loaded model uses attention-style per-token cache blocks."""
+
+    has_fixed_cache: bool = False
+    """Whether the loaded model uses fixed-size per-sequence cache slots."""
+
     def __post_init__(self):
         if self.checkpoint_path is not None:
             assert os.path.isdir(self.checkpoint_path)

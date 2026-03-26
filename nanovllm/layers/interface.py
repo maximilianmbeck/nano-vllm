@@ -53,6 +53,9 @@ class Cache(ABC, Generic[TCacheState]):
       --> We say we "initialize" the cache tensors when are allocated from outside and passed into the cache, and we "allocate" when the cache tensors are allocated from inside the cache.
     """
 
+    requires_attention_blocks: bool = False
+    requires_fixed_cache_blocks: bool = False
+
     @property
     def cache_state(self) -> TCacheState:
         """
@@ -171,6 +174,22 @@ class LayerWithCache(Protocol):
 
 
 class ModelWithCache(nn.Module):
+    def iter_caches(self):
+        for module in self.modules():
+            if isinstance(module, LayerWithCache) and module.cache is not None:
+                yield module.cache
+
+    def has_attention_cache(self) -> bool:
+        return any(cache.requires_attention_blocks for cache in self.iter_caches())
+
+    def has_fixed_cache(self) -> bool:
+        return any(cache.requires_fixed_cache_blocks for cache in self.iter_caches())
+
+    def reset_fixed_cache_block(self, cache_block_idx: int) -> None:
+        for cache in self.iter_caches():
+            if cache.requires_fixed_cache_blocks:
+                cache.reset(cache_block_idx)
+
     def allocate_cache(
         self,
         num_cache_blocks: int,
@@ -223,10 +242,10 @@ class ModelWithCache(nn.Module):
         Returns the total cache size in bytes for all caches in the model, which can be used to determine how many blocks to allocate for each sequence in the block manager based on the target GPU memory utilization.
         """
         total_cache_size = 0
-        for module in self.modules():
-            if isinstance(module, LayerWithCache) and module.cache is not None:
-                cache_dtype = module.cache.dtype
+        for cache in self.iter_caches():
+            if cache is not None:
+                cache_dtype = cache.dtype
                 if cache_dtype is None:
                     cache_dtype = next(self.parameters()).dtype
-                total_cache_size += module.cache.cache_block_bytes(dtype=cache_dtype)
+                total_cache_size += cache.cache_block_bytes(dtype=cache_dtype)
         return total_cache_size

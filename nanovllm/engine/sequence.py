@@ -28,7 +28,7 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
-        # TODO from here add a cache_block_idx for fixed cache block allocation
+        self.cache_block_idx: int = -1  # The cache block idx for the fixed state cache, e.g. for mLSTM or SWA. -1 means not allocated yet.
 
     def __len__(self) -> int:
         return self.num_tokens
@@ -81,6 +81,7 @@ class Sequence:
             self.num_prompt_tokens,
             self.num_cached_tokens,
             self.block_table,
+            self.cache_block_idx,
             self.token_ids if self.num_completion_tokens == 0 else self.last_token,
         )
 
@@ -90,6 +91,7 @@ class Sequence:
             self.num_prompt_tokens,
             self.num_cached_tokens,
             self.block_table,
+            self.cache_block_idx,
         ) = state[:-1]
         if self.num_completion_tokens == 0:
             self.token_ids = state[-1]

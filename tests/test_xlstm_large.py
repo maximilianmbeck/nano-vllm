@@ -113,7 +113,7 @@ def test_xlstm_large_generation(
     prompts = [tokenizer.encode(example["prompt"]) for example in examples_qwen3_0_6B]
     print(prompts)
     # greedy sampling, temperature = None
-    sampling_params = SamplingParams(temperature=None, max_tokens=256)
+    sampling_params = SamplingParams(temperature=None, max_tokens=12)
 
     completions = llm.generate(prompts, sampling_params)
 

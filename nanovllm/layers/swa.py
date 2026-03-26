@@ -194,6 +194,8 @@ def update_swa_cache_state(
 
 
 class SWACache(Cache[SWACacheState]):
+    requires_fixed_cache_blocks = True
+
     def __init__(
         self,
         num_heads_kv: int,

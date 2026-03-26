@@ -38,7 +38,16 @@ class LLMEngine:
                 config.checkpoint_path, use_fast=True
             )
         config.eos = self.tokenizer.eos_token_id
-        self.scheduler = Scheduler(config)
+        config.has_attention_cache = self.model_runner.model.has_attention_cache()
+        config.has_fixed_cache = self.model_runner.model.has_fixed_cache()
+        if config.has_fixed_cache:
+            config.enable_prefix_cache = False
+        if config.num_fixed_cache_blocks < 0 and config.has_fixed_cache:
+            config.num_fixed_cache_blocks = config.num_kv_cache_blocks
+        self.scheduler = Scheduler(
+            config,
+            reset_fixed_cache_block_fn=self.model_runner.reset_fixed_cache_block,
+        )
 
         # Register the exit function to clean up the model runner processes when the program exits.
         # atexit.register(self.exit)

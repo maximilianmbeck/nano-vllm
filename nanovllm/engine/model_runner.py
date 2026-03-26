@@ -71,6 +71,10 @@ class ModelRunner:
             config=config.get_model_config(),
             cache_config=config.get_cache_config(),
         )
+        config.has_attention_cache = self.model.has_attention_cache()
+        config.has_fixed_cache = self.model.has_fixed_cache()
+        if config.has_fixed_cache and config.num_fixed_cache_blocks < 0:
+            config.num_fixed_cache_blocks = config.num_kv_cache_blocks
 
         self.sampler = Sampler()
         self.allocate_kv_cache()
@@ -199,6 +203,12 @@ class ModelRunner:
         LOGGER.debug(f"Allocating KV cache with {num_kvcache_blocks} blocks.")
 
         self.cache_dict = self.model.allocate_cache(num_cache_blocks=num_kvcache_blocks)
+        if self.config.has_fixed_cache and self.config.num_fixed_cache_blocks < 0:
+            self.config.num_fixed_cache_blocks = num_kvcache_blocks
+
+    def reset_fixed_cache_block(self, cache_block_idx: int) -> None:
+        if self.config.has_fixed_cache:
+            self.model.reset_fixed_cache_block(cache_block_idx)
 
     def prepare_block_tables(self, seqs: list[Sequence]) -> torch.Tensor:
         """Creates a block table tensor of shape (N_seq, max_num_blocks).
@@ -212,6 +222,46 @@ class ModelRunner:
             block_tables, dtype=torch.int32, pin_memory=True
         ).cuda(non_blocking=True)
         return block_tables
+
+    def prepare_cache_block_table(self, seqs: list[Sequence]) -> torch.Tensor | None:
+        if not self.config.has_fixed_cache:
+            return None
+        cache_block_table = torch.tensor(
+            [seq.cache_block_idx for seq in seqs], dtype=torch.int32, pin_memory=True
+        ).cuda(non_blocking=True)
+        return cache_block_table
+
+    def prepare_and_set_context(
+        self,
+        is_prefill: bool,
+        cu_seqlens_q: list[int],
+        cu_seqlens_k: list[int],
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        slot_mapping: list[int],
+        context_lens: list[int],
+        block_tables: torch.Tensor,
+        cache_block_table: torch.Tensor | None = None,
+    ):
+        set_context(
+            is_prefill=is_prefill,
+            cu_seqlens_q=torch.tensor(
+                cu_seqlens_q, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True),
+            cu_seqlens_k=torch.tensor(
+                cu_seqlens_k, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            slot_mapping=torch.tensor(
+                slot_mapping, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True),
+            context_lens=torch.tensor(
+                context_lens, dtype=torch.int32, pin_memory=True
+            ).cuda(non_blocking=True),
+            block_tables=block_tables,
+            cache_block_table=cache_block_table,
+        )
 
     def prepare_prefill(
         self, seqs: list[Sequence]
@@ -238,18 +288,23 @@ class ModelRunner:
         max_seqlen_k = 0
         # Mapping between the actual cache slots in the (allocated) kv cache and the tokens in the input_ids.
         slot_mapping: list[int] = []
+        context_lens: list[int] = []
         block_tables = None
+        cache_block_table = self.prepare_cache_block_table(seqs)
         for seq in seqs:
             seqlen = len(seq)
             input_ids.extend(seq.token_ids[seq.num_cached_tokens :])
             positions.extend(list(range(seq.num_cached_tokens, seqlen)))
+            context_lens.append(seqlen)
             seqlen_q = seqlen - seq.num_cached_tokens
             seqlen_k = seqlen
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
-            if not seq.block_table:  # warmup
+            if (
+                not self.config.has_attention_cache or not seq.block_table
+            ):  # warmup or fixed-state-only
                 continue
             for i in range(seq.num_cached_blocks, seq.num_blocks):
                 start = seq.block_table[i] * self.block_size
@@ -262,7 +317,11 @@ class ModelRunner:
         # In case we have a prefix cache (i.e. cu_seqlens_k[-1] > cu_seqlens_q[-1]),
         # we need to prepare the block tables for flash attention with block tables.
         # block_tables (N_seq, max_num_blocks): the block table for each sequence, where max_num_blocks is the maximum number of blocks among the sequences in the batch (padded by -1).
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
+        if (
+            self.config.has_attention_cache
+            and self.config.enable_prefix_cache
+            and cu_seqlens_k[-1] > cu_seqlens_q[-1]
+        ):  # prefix cache
             block_tables = self.prepare_block_tables(seqs)
 
         # Convert to tensors and move to GPU (non-blocking)
@@ -273,32 +332,27 @@ class ModelRunner:
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
-        # set the context for flash attention with block tables
-        cu_seqlens_q = torch.tensor(
-            cu_seqlens_q, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(
-            cu_seqlens_k, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(
-            slot_mapping, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        set_context(
+
+        self.prepare_and_set_context(
             is_prefill=True,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             slot_mapping=slot_mapping,
-            context_lens=None,
+            context_lens=context_lens,
             block_tables=block_tables,
-            # TODO set also cache block tables
+            cache_block_table=cache_block_table,
         )
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Prepares the input_ids, positions, and the context for the decode step based on the given sequences.
+
+        Main difference to prepare_prefill():
+        - The input_ids only contain the last token of each sequence in the batch, while in prepare_prefill()
+          the input_ids contain all tokens of all sequences in the batch, which are not cached yet.
 
         Returns:
         - input_ids (N_tok,): The input ids for the decode step, which are the last tokens of each sequence in the batch.
@@ -309,19 +363,23 @@ class ModelRunner:
         positions: list[int] = []
         slot_mapping: list[int] = []
         context_lens: list[int] = []
-        # Cumulative sequence lengths for q and k, used for the flash attention with block tables.
-        # The first element is 0, and the i-th element is the cumulative sequence length of the first i sequences in the batch.
         cu_seqlens_q = [0]
-        # TODO from here: swa also needs cu_seqlens_k
+        cu_seqlens_k = [0]
+        max_seqlen_k = 0
         for seq in seqs:
             input_ids.append(seq.last_token)
             positions.append(len(seq) - 1)
             context_lens.append(len(seq))
             # We are decoding one token for each sequence, therefore + 1
             cu_seqlens_q.append(cu_seqlens_q[-1] + 1)
-            slot_mapping.append(
-                seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
-            )
+            cu_seqlens_k.append(cu_seqlens_k[-1] + len(seq))
+            max_seqlen_k = max(max_seqlen_k, len(seq))
+            if self.config.has_attention_cache:
+                slot_mapping.append(
+                    seq.block_table[-1] * self.block_size
+                    + seq.last_block_num_tokens
+                    - 1
+                )
 
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
@@ -329,26 +387,22 @@ class ModelRunner:
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(
             non_blocking=True
         )
-        slot_mapping = torch.tensor(
-            slot_mapping, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        context_lens = torch.tensor(
-            context_lens, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(
-            cu_seqlens_q, dtype=torch.int32, pin_memory=True
-        ).cuda(non_blocking=True)
 
-        block_tables = self.prepare_block_tables(seqs)
+        block_tables = (
+            self.prepare_block_tables(seqs) if self.config.has_attention_cache else None
+        )
+        cache_block_table = self.prepare_cache_block_table(seqs)
 
-        set_context(
+        self.prepare_and_set_context(
             is_prefill=False,
             cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=1,  # we are decoding one token at a time, so max_seqlen_q is 1 (no combined prefill and decode for now)
+            max_seqlen_k=max_seqlen_k,
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
-            # TODO set also cache block tables
+            cache_block_table=cache_block_table,
         )
         return input_ids, positions
 
@@ -388,9 +442,16 @@ class ModelRunner:
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, : context.block_tables.size(1)] = (
-                context.block_tables
-            )
+            graph_vars["block_tables"].fill_(-1)
+            if context.block_tables is not None:
+                graph_vars["block_tables"][:bs, : context.block_tables.size(1)] = (
+                    context.block_tables
+                )
+            if (
+                "cache_block_table" in graph_vars
+                and context.cache_block_table is not None
+            ):
+                graph_vars["cache_block_table"][:bs] = context.cache_block_table
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
@@ -428,6 +489,7 @@ class ModelRunner:
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
+        cache_block_table = torch.zeros(max_bs, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
         self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
         self.graphs = {}
@@ -440,6 +502,9 @@ class ModelRunner:
                 slot_mapping=slot_mapping[:bs],
                 context_lens=context_lens[:bs],
                 block_tables=block_tables[:bs],
+                cache_block_table=cache_block_table[:bs]
+                if self.config.has_fixed_cache
+                else None,
             )
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])  # warmup
             with torch.cuda.graph(graph, self.graph_pool):
@@ -456,5 +521,6 @@ class ModelRunner:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            cache_block_table=cache_block_table,
             outputs=outputs,
         )

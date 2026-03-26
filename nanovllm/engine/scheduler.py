@@ -1,18 +1,46 @@
 from collections import deque
+from collections.abc import Callable
 
 from nanovllm.config import Config
-from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.block_manager import (
+    BlockManager,
+    BlockManagerNoPrefixCache,
+    BlockManagerProtocol,
+)
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 
 
 class Scheduler:
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        reset_fixed_cache_block_fn: Callable[[int], None] | None = None,
+    ):
+        self.block_manager: BlockManagerProtocol
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
-        self.block_manager = BlockManager(
-            config.num_kv_cache_blocks, config.kv_cache_block_size
-        )
+        Sequence.block_size = config.kv_cache_block_size
+
+        use_no_prefix_cache = (not config.enable_prefix_cache) or config.has_fixed_cache
+        if use_no_prefix_cache:
+            num_fixed_cache_blocks = (
+                config.num_fixed_cache_blocks
+                if config.num_fixed_cache_blocks > 0
+                else config.num_kv_cache_blocks
+            )
+            self.block_manager = BlockManagerNoPrefixCache(
+                num_blocks=config.num_kv_cache_blocks,
+                block_size=config.kv_cache_block_size,
+                num_fixed_cache_blocks=num_fixed_cache_blocks,
+                use_attention_blocks=config.has_attention_cache,
+                use_fixed_cache_blocks=config.has_fixed_cache,
+                reset_fixed_cache_block_fn=reset_fixed_cache_block_fn,
+            )
+        else:
+            self.block_manager = BlockManager(
+                config.num_kv_cache_blocks, config.kv_cache_block_size
+            )
         # Queues for sequences waiting to be scheduled and currently running.
         # Sequences in the waiting queue are in the order of arrival, and sequences in the running queue are in the order of scheduling.
         self.waiting: deque[Sequence] = deque()
