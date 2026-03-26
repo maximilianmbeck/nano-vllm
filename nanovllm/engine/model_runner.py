@@ -71,6 +71,7 @@ class ModelRunner:
             config=config.get_model_config(),
             cache_config=config.get_cache_config(),
         )
+        LOGGER.debug(f"Model loaded with config: {config.get_model_config()}")
         config.has_attention_cache = self.model.has_attention_cache()
         config.has_fixed_cache = self.model.has_fixed_cache()
         if config.has_fixed_cache and config.num_fixed_cache_blocks < 0:

@@ -6,7 +6,6 @@ from collections import OrderedDict
 from dataclasses import asdict, is_dataclass
 from glob import glob
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import torch
 from safetensors import safe_open

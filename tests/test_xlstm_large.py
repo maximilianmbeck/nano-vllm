@@ -374,17 +374,51 @@ def test_xlstm_large_logits_tp(
 def test_load_xlstm7b_huggingface_checkpoint(
     test_output_folder,
     test_session_folder,  # Does logger setup and provides a unique folder for this test session
+    examples_qwen3_0_6B,  # Reusing the same examples as qwen3 for generation testing since we don't have reference generations for xlstm large yet
 ):
+    from pathlib import Path
+
+    from nanovllm.models.xlstm_large import create_xlstm_large_model_config
     from nanovllm.utils.loader import create_and_load_model
 
-    checkpoint_folder = "/nfs-gpu/xlstm-distillation/work_max/models/2602/xlstm_7b"
+    tokenizer = AutoTokenizer.from_pretrained(XLSTM_7B_CKPT_PATH, use_fast=True)
 
-    xlstm_large_7b = create_and_load_model(
+    with open(Path(XLSTM_7B_CKPT_PATH) / "config.json") as f:
+        config_dict = json.load(f)
+
+    xlstm_large_config = create_xlstm_large_model_config(config_dict)
+    xlstm_large_config.chunkwise_kernel = "chunkwise--triton_limit_chunk"
+
+    llm = LLM(
         model_type="xlstm_large",
-        checkpoint_path=checkpoint_folder,
-        tp_rank=0,
-        tp_size=1,
+        model_config=xlstm_large_config,
+        checkpoint_path=XLSTM_7B_CKPT_PATH,
+        enforce_eager=True,
+        tensor_parallel_size=1,
+        tokenizer=tokenizer,
+        # num_kv_cache_blocks=10,
+        max_num_seqs=16,
     )
+
     LOGGER.info(
-        "Testing loading of Hugging Face checkpoint with nano vLLM xLSTM large model..."
+        "Testing loading of Hugging Face xLSTM 7B checkpoint with nano vLLM xLSTM large model..."
     )
+    # NOTE: we need the bos_token_id to be the first token, because this is how the model was pretrained.
+    prompts = [
+        [tokenizer.bos_token_id] + tokenizer.encode(example["prompt"])
+        for example in examples_qwen3_0_6B
+    ]
+    print(prompts)
+    # greedy sampling, temperature = None
+    sampling_params = SamplingParams(temperature=None, max_tokens=256)
+
+    completions = llm.generate(prompts, sampling_params)
+
+    LOGGER.info(f"Prompts: {[example['prompt'] for example in examples_qwen3_0_6B]}")
+    LOGGER.info(
+        f"Generated completions: {[completion['text'] for completion in completions]}"
+    )
+
+    llm.exit()
+    del llm
+    torch.cuda.empty_cache()
