@@ -70,6 +70,8 @@ class ModelRunner:
             checkpoint_path=config.checkpoint_path,
             config=config.get_model_config(),
             cache_config=config.get_cache_config(),
+            tp_rank=self.rank,
+            tp_size=self.world_size,
         )
         LOGGER.debug(f"Model loaded with config: {config.get_model_config()}")
         config.has_attention_cache = self.model.has_attention_cache()

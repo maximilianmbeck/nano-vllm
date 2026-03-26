@@ -379,7 +379,6 @@ def test_load_xlstm7b_huggingface_checkpoint(
     from pathlib import Path
 
     from nanovllm.models.xlstm_large import create_xlstm_large_model_config
-    from nanovllm.utils.loader import create_and_load_model
 
     tokenizer = AutoTokenizer.from_pretrained(XLSTM_7B_CKPT_PATH, use_fast=True)
 
@@ -387,17 +386,15 @@ def test_load_xlstm7b_huggingface_checkpoint(
         config_dict = json.load(f)
 
     xlstm_large_config = create_xlstm_large_model_config(config_dict)
-    xlstm_large_config.chunkwise_kernel = "chunkwise--triton_limit_chunk"
+    xlstm_large_config.chunkwise_kernel = "chunkwise--triton_limit_chunk"  # TODO: there is a core dump with xl_chunk kernel, need to investigate further
 
     llm = LLM(
         model_type="xlstm_large",
         model_config=xlstm_large_config,
         checkpoint_path=XLSTM_7B_CKPT_PATH,
         enforce_eager=True,
-        tensor_parallel_size=1,
+        tensor_parallel_size=1,  # 2 also works
         tokenizer=tokenizer,
-        # num_kv_cache_blocks=10,
-        max_num_seqs=16,
     )
 
     LOGGER.info(
