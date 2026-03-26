@@ -13,10 +13,9 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
-if TYPE_CHECKING:
-    from nanovllm.config import CacheConfig, ModelConfigBase
-    from nanovllm.layers.interface import ModelWithCache
-
+from nanovllm.config import CacheConfig, ModelConfigBase
+from nanovllm.layers.interface import ModelWithCache
+from nanovllm.models import get_model_class
 
 LOGGER = logging.getLogger(__name__)
 
@@ -190,18 +189,57 @@ def save_model(save_dir: str | Path, model: nn.Module, exist_ok: bool = False) -
 
 def create_and_load_model(
     model_type: str,
-    config: "ModelConfigBase",
-    cache_config: "CacheConfig",
+    config: ModelConfigBase | None = None,
+    cache_config: CacheConfig | None = None,
     checkpoint_path: str | None = None,
-) -> "ModelWithCache":
+    tp_rank: int | None = None,
+    tp_size: int | None = None,
+) -> ModelWithCache:
     """Creates a model instance of the specified type and loads the checkpoint if provided."""
     from nanovllm.models import get_model_class
 
     model_class = get_model_class(model_type)
 
-    model = model_class(config, cache_config=cache_config)
+    if config is None:
+        assert checkpoint_path is not None, (
+            "Checkpoint path must be provided if config is not given."
+        )
+        config = load_config_from_checkpoint(model_type, checkpoint_path)
+
+    model = model_class(
+        config, cache_config=cache_config, tp_rank=tp_rank, tp_size=tp_size
+    )
 
     if checkpoint_path is not None:
         load_model(model, path=checkpoint_path)
 
     return model
+
+
+def load_config_from_checkpoint(
+    model_type: str, checkpoint_path: str
+) -> "ModelConfigBase":
+    """Loads the model config from a checkpoint directory."""
+
+    from dacite import from_dict
+    from transformers import PretrainedConfig
+
+    model_class = get_model_class(model_type)
+    assert hasattr(model_class, "config_class"), (
+        f"Model class {model_class} must have a config_class attribute pointing to the model config dataclass."
+    )
+
+    model_config_class = model_class.config_class
+
+    if issubclass(model_config_class, PretrainedConfig):
+        model_config = PretrainedConfig.from_pretrained(checkpoint_path)
+    else:
+        with open(Path(checkpoint_path) / "config.json") as f:
+            config_dict = json.load(f)
+
+        if hasattr(model_class, "config_from_dict_fn"):
+            model_config = model_class.config_from_dict_fn(config_dict)
+        else:
+            model_config = from_dict(model_config_class, config_dict)
+
+    return model_config

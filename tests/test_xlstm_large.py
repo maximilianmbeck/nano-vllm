@@ -371,5 +371,20 @@ def test_xlstm_large_logits_tp(
         assert metrics_results["bfloat16"]["topk-5_index_match"] > 0.836
 
 
-def test_xlstm_large_generate():
-    pass
+def test_load_xlstm7b_huggingface_checkpoint(
+    test_output_folder,
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+):
+    from nanovllm.utils.loader import create_and_load_model
+
+    checkpoint_folder = "/nfs-gpu/xlstm-distillation/work_max/models/2602/xlstm_7b"
+
+    xlstm_large_7b = create_and_load_model(
+        model_type="xlstm_large",
+        checkpoint_path=checkpoint_folder,
+        tp_rank=0,
+        tp_size=1,
+    )
+    LOGGER.info(
+        "Testing loading of Hugging Face checkpoint with nano vLLM xLSTM large model..."
+    )

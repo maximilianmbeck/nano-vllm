@@ -311,7 +311,7 @@ def create_xlstm_large_model_config(config_dict: dict[str, Any]) -> xLSTMLargeCo
     else:
         if "transformers_version" in config_dict:
             # This is a transformers config dict, we need to convert it to xLSTMLargeConfig
-            hidden_size = config_dict["hidden_size"]
+            hidden_size = config_dict["embedding_dim"]
 
         elif "qk_dim_factor" in config_dict and "v_dim_factor" in config_dict:
             hidden_size = config_dict["embedding_dim"]
@@ -372,7 +372,8 @@ class xLSTMLargeForCausalLM(ModelWithCache):
         "proj_down": "down_proj",
         "multihead_norm": "mlstm_cell.norm_multihead",
         "out_norm": "norm_out",
-        "embedding": "backbone.embed_tokens",
+        "embedding.": "backbone.embed_tokens",  # state_dict key for xlstm repo version
+        "backbone.embeddings": "backbone.embed_tokens",  # state_dict key huggingface version
     }
 
     def __init__(

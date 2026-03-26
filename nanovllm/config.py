@@ -1,11 +1,6 @@
-import json
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from pathlib import Path
-
-from dacite import from_dict
-from transformers import PretrainedConfig
 
 
 class ModelConfigBase(ABC):
@@ -95,25 +90,11 @@ class Config:
         assert self.checkpoint_path is not None, (
             "checkpoint path must be specified in Config if model_config is not provided"
         )
-        from nanovllm.models import get_model_class
+        from nanovllm.utils.loader import load_config_from_checkpoint
 
-        model_class = get_model_class(self.model_type)
-        assert hasattr(model_class, "config_class"), (
-            f"Model class {model_class} must have a config_class attribute pointing to the model config dataclass."
+        self.model_config = load_config_from_checkpoint(
+            self.model_type, self.checkpoint_path
         )
-
-        model_config_class = model_class.config_class
-
-        if issubclass(model_config_class, PretrainedConfig):
-            self.model_config = PretrainedConfig.from_pretrained(self.checkpoint_path)
-        else:
-            with open(Path(self.checkpoint_path) / "config.json") as f:
-                config_dict = json.load(f)
-
-            if hasattr(model_class, "config_from_dict_fn"):
-                self.model_config = model_class.config_from_dict_fn(config_dict)
-            else:
-                self.model_config = from_dict(model_config_class, config_dict)
         return self.model_config
 
     def get_cache_config(self) -> CacheConfig:
