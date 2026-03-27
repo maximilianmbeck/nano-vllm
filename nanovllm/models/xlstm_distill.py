@@ -257,7 +257,10 @@ class xLSTMAttentionSWALayer(nn.Module):
             k, repeats=self.num_heads_q_local // self.num_heads_kv_local, dim=1
         )
         k_mlstm = self.k_head_proj(k_mlstm)  # (N, num_heads_q_local, head_size)
+
         # apply the softmax activation on the head dimension for queries and keys
+        q_mlstm = torch.softmax(q_mlstm, dim=1)
+        k_mlstm = torch.softmax(k_mlstm, dim=1)
 
         # Repeat the values to (N, num_heads_q_local, head_size)
         v_mlstm = torch.repeat_interleave(
