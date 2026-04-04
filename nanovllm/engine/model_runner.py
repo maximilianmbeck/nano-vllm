@@ -246,6 +246,9 @@ class ModelRunner:
         block_tables: torch.Tensor,
         cache_block_table: torch.Tensor | None = None,
     ):
+        # TODO: compute the cache state updates, e.g. here we should call the methods like update_swa_cache_state() in order to compute the cache_indices_list_seq_indices_list
+        # We might want to think of an abstraction that considers all stateful caches.
+        # TODO compute the sliding window attention mask here (again think of the abstraction here.)
         set_context(
             is_prefill=is_prefill,
             cu_seqlens_q=torch.tensor(
