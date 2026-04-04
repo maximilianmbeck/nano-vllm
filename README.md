@@ -14,6 +14,18 @@ The intention behind this is that here we have full control over the model imple
 In order to enable fast generation speed, CUDA graphs are a must have. So far we could not enable CUDA graphs because of the missing varlen kernels.
 
 
+## Quickstart
+
+The easiest way to get up to date in this codebase is to have a look at the tests.
+
+For example to run the generation with xLSTM 7B, run the following test / command:
+
+`pytest tests/test_xlstm_large.py::test_xlstm_large_generation -q -s`
+
+Note: You might need to download the xLSTM 7B checkpoint first and adapt the `XLSTM_7B_CKPT_PATH` in test_xlstm_large.py
+
+
+
 ## Next steps
 
 Here we list the next steps / milestones towards a minimal fully working inference engine.
