@@ -110,10 +110,48 @@ def test_xlstm_large_generation(
         tp_size=1,
     )
     LOGGER.info("Testing generation with nano vLLM xLSTM large model...")
-    prompts = [tokenizer.encode(example["prompt"]) for example in examples_qwen3_0_6B]
-    print(prompts)
+    prompts = [
+        [tokenizer.bos_token_id, *tokenizer.encode(example["prompt"])]
+        for example in examples_qwen3_0_6B
+    ]
+    print(f"Prompts: {[tokenizer.decode(prompt) for prompt in prompts]}")
     # greedy sampling, temperature = None
-    sampling_params = SamplingParams(temperature=None, max_tokens=12)
+    sampling_params = SamplingParams(temperature=None, max_tokens=128)
+
+    completions = llm.generate(prompts, sampling_params)
+
+    llm.exit()
+    del llm
+    torch.cuda.empty_cache()
+    LOGGER.info(
+        f"Generated completions: {[completion['text'] for completion in completions]}"
+    )
+
+
+def test_xlstm_large_scaling_law_ckpt_generation(
+    test_output_folder,
+    test_session_folder,  # Does logger setup and provides a unique folder for this test session
+    examples_qwen3_0_6B,  # Reusing the same examples as qwen3 for generation testing since we don't have reference generations for xlstm large yet
+):
+    model_path = "/nfs-gpu/users_work/beck/xlstm_sclaw_ckpts/converted/xlstm/tokenparam/mlstm_v1--tokenparam--ctx-8192--params-1.42B--tokens-1.56T--id-7wwry7p1"
+
+    tokenizer = AutoTokenizer.from_pretrained("NX-AI/xLSTM-7b")
+
+    llm = LLM(
+        model_type="xlstm_large",
+        checkpoint_path=model_path,
+        enforce_eager=True,
+        tensor_parallel_size=1,
+        tokenizer=tokenizer,
+    )
+    LOGGER.info("Testing generation with nano vLLM xLSTM large model...")
+    prompts = [
+        [tokenizer.bos_token_id, *tokenizer.encode(example["prompt"])]
+        for example in examples_qwen3_0_6B
+    ]
+    print(f"Prompts: {[tokenizer.decode(prompt) for prompt in prompts]}")
+    # greedy sampling, temperature = None
+    sampling_params = SamplingParams(temperature=None, max_tokens=128)
 
     completions = llm.generate(prompts, sampling_params)
 
@@ -371,7 +409,7 @@ def test_xlstm_large_logits_tp(
         assert metrics_results["bfloat16"]["topk-5_index_match"] > 0.836
 
 
-def test_load_xlstm7b_huggingface_checkpoint(
+def test_xlstm_large_xlstm7b_generation(
     test_output_folder,
     test_session_folder,  # Does logger setup and provides a unique folder for this test session
     examples_qwen3_0_6B,  # Reusing the same examples as qwen3 for generation testing since we don't have reference generations for xlstm large yet

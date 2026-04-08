@@ -372,7 +372,7 @@ class xLSTMLargeForCausalLM(ModelWithCache):
         "proj_down": "down_proj",
         "multihead_norm": "mlstm_cell.norm_multihead",
         "out_norm": "norm_out",
-        "embedding.": "backbone.embed_tokens",  # state_dict key for xlstm repo version
+        "embedding.": "backbone.embed_tokens.",  # state_dict key for xlstm repo version
         "backbone.embeddings": "backbone.embed_tokens",  # state_dict key huggingface version
     }
 
