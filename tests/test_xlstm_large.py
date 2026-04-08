@@ -133,7 +133,7 @@ def test_xlstm_large_scaling_law_ckpt_generation(
     test_session_folder,  # Does logger setup and provides a unique folder for this test session
     examples_qwen3_0_6B,  # Reusing the same examples as qwen3 for generation testing since we don't have reference generations for xlstm large yet
 ):
-    model_path = "/nfs-gpu/users_work/beck/xlstm_sclaw_ckpts/converted/xlstm/tokenparam/mlstm_v1--tokenparam--ctx-8192--params-1.42B--tokens-1.56T--id-7wwry7p1"
+    model_path = "/nfs-gpu/users_work/beck/xlstm_sclaw_ckpts/converted/xlstm_tokenparam/mlstm_v1--tokenparam--ctx-8192--params-2.78B--tokens-612.37B--id-b6nbl9yz"
 
     tokenizer = AutoTokenizer.from_pretrained("NX-AI/xLSTM-7b")
 
